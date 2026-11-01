@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">App Lock</string>
+    <string name="accessibility_service_description">Provides real-time instant foreground app detection for App Lock to immediately protect selected applications with 0ms delay.</string>
+</resources>

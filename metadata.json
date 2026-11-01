@@ -1,0 +1,6 @@
+{
+  "name": "App Lock",
+  "description": "Real native Android App Lock application with PIN, fingerprint biometrics, app monitoring, anti-bypass protection, and modern Material 3 UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
