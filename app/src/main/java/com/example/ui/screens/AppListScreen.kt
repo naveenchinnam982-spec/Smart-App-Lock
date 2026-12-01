@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -54,6 +55,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -76,6 +80,7 @@ import com.example.service.AppSessionManager
 import com.example.utils.PermissionUtils
 import android.content.Intent
 import com.example.ui.PermissionActivity
+import com.example.utils.PackageUtils
 
 enum class AppsTabFilter(val label: String) {
     ALL("ALL"),
@@ -85,9 +90,11 @@ enum class AppsTabFilter(val label: String) {
 
 enum class AppCategoryFilter(val label: String) {
     ALL("All"),
+    RECOMMENDED("⭐ Recommended"),
+    FINANCE("UPI & Banking"),
     SOCIAL("Social & Chat"),
     MEDIA("Media"),
-    FINANCE("Finance"),
+    GAMES("Games"),
     SYSTEM("System")
 }
 
@@ -98,6 +105,7 @@ fun AppListScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedTab by remember { mutableStateOf(AppsTabFilter.ALL) }
@@ -105,9 +113,22 @@ fun AppListScreen(
     var isLoading by remember { mutableStateOf(true) }
     var criticalAppWarningShowing by remember { mutableStateOf(false) }
     var selectedAppForDetail by remember { mutableStateOf<AppItem?>(null) }
+    var areCorePermissionsGranted by remember {
+        mutableStateOf(PermissionUtils.areCorePermissionsGranted(context))
+    }
 
     var appList by remember { mutableStateOf<List<AppItem>>(emptyList()) }
     val coroutineScope = rememberCoroutineScope()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                areCorePermissionsGranted = PermissionUtils.areCorePermissionsGranted(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun loadApps() {
         coroutineScope.launch {
@@ -177,9 +198,11 @@ fun AppListScreen(
 
             val matchesCategory = when (selectedCategory) {
                 AppCategoryFilter.ALL -> true
+                AppCategoryFilter.RECOMMENDED -> PackageUtils.isRecommendedPrivacyApp(app.packageName)
+                AppCategoryFilter.FINANCE -> app.category == "Finance"
                 AppCategoryFilter.SOCIAL -> app.category == "Social" || app.category == "Messaging"
                 AppCategoryFilter.MEDIA -> app.category == "Media"
-                AppCategoryFilter.FINANCE -> app.category == "Finance"
+                AppCategoryFilter.GAMES -> app.category == "Games"
                 AppCategoryFilter.SYSTEM -> app.isSystemApp
             }
 
@@ -245,9 +268,6 @@ fun AppListScreen(
             Spacer(modifier = Modifier.height(4.dp))
 
             // Check essential Android permissions needed for App Lock detection
-            val areCorePermissionsGranted = remember(context) {
-                PermissionUtils.areCorePermissionsGranted(context)
-            }
             if (!areCorePermissionsGranted) {
                 Card(
                     modifier = Modifier
@@ -294,6 +314,89 @@ fun AppListScreen(
                                 text = "Tap here to grant Usage Access & Draw Over Apps so App Lock can detect and lock apps.",
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                 color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+
+            // 1-Tap Quick Protect Banner for Recommended UPI & Privacy Apps
+            val unlockedRecommendedApps = remember(appList) {
+                appList.filter { PackageUtils.isRecommendedPrivacyApp(it.packageName) && !it.isLocked && !it.isCriticalSystemApp }
+            }
+            if (unlockedRecommendedApps.isNotEmpty()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("quick_protect_recommended_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Protect UPI & Privacy Apps",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "${unlockedRecommendedApps.size} sensitive apps (UPI, WhatsApp, Gallery) are unlocked",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val pkgsToLock = unlockedRecommendedApps.map { it.packageName }
+                                appList = appList.map {
+                                    if (pkgsToLock.contains(it.packageName)) it.copy(isLocked = true) else it
+                                }
+                                pkgsToLock.forEach { AppSessionManager.addProtectedPackage(it) }
+                                coroutineScope.launch {
+                                    for (pkg in pkgsToLock) {
+                                        val item = appList.find { it.packageName == pkg } ?: continue
+                                        repository.setAppLocked(item, true)
+                                    }
+                                    loadApps()
+                                    try {
+                                        AppMonitorService.start(context)
+                                    } catch (_: Exception) {}
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                        ) {
+                            Text(
+                                text = "Lock (${unlockedRecommendedApps.size})",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                             )
                         }
                     }
@@ -715,6 +818,9 @@ fun AppListScreen(
                                     },
                                     onCriticalAppClick = {
                                         criticalAppWarningShowing = true
+                                    },
+                                    onSettingsClick = {
+                                        selectedAppForDetail = app
                                     }
                                 )
                             }
@@ -766,6 +872,9 @@ fun AppListScreen(
                                     },
                                     onCriticalAppClick = {
                                         criticalAppWarningShowing = true
+                                    },
+                                    onSettingsClick = {
+                                        selectedAppForDetail = app
                                     }
                                 )
                             }
@@ -817,6 +926,9 @@ fun AppListScreen(
                                     },
                                     onCriticalAppClick = {
                                         criticalAppWarningShowing = true
+                                    },
+                                    onSettingsClick = {
+                                        selectedAppForDetail = app
                                     }
                                 )
                             }

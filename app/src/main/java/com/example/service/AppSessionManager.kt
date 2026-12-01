@@ -15,6 +15,8 @@ object AppSessionManager {
 
     private val unlockedSessions = ConcurrentHashMap<String, UnlockedSession>()
     private val protectedPackages = ConcurrentHashMap.newKeySet<String>()
+    private val scheduledCandidatePackages = ConcurrentHashMap.newKeySet<String>()
+    private val activeScheduledPackages = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     var isLockActivityShowing: Boolean = false
@@ -189,28 +191,48 @@ object AppSessionManager {
         protectedPackages.addAll(packages)
     }
 
+    fun syncScheduledCandidatePackages(packages: Collection<String>) {
+        scheduledCandidatePackages.clear()
+        scheduledCandidatePackages.addAll(packages)
+        // Drop active scheduled flags for packages no longer scheduled
+        activeScheduledPackages.retainAll(packages.toSet())
+    }
+
+    fun hasScheduledCandidate(packageName: String): Boolean {
+        return scheduledCandidatePackages.contains(packageName)
+    }
+
+    fun setScheduledLockActive(packageName: String, active: Boolean) {
+        if (active) {
+            activeScheduledPackages.add(packageName)
+        } else {
+            activeScheduledPackages.remove(packageName)
+        }
+    }
+
     fun addProtectedPackage(packageName: String) {
         protectedPackages.add(packageName)
-        relockApp(packageName)
+        relockApp(packageName, force = true)
     }
 
     fun removeProtectedPackage(packageName: String) {
         protectedPackages.remove(packageName)
-        relockApp(packageName)
+        relockApp(packageName, force = true)
     }
 
     fun isPackageProtected(packageName: String): Boolean {
         if (packageName.isEmpty()) return false
         if (isLauncher(packageName) || isSystemUi(packageName) || isCallRelatedPackage(packageName)) return false
-        return protectedPackages.contains(packageName)
+        return protectedPackages.contains(packageName) || activeScheduledPackages.contains(packageName)
     }
 
     fun getProtectedPackages(): Set<String> {
-        return protectedPackages.toSet()
+        return (protectedPackages + activeScheduledPackages).toSet()
     }
 
     fun clearProtectedPackages() {
         protectedPackages.clear()
+        activeScheduledPackages.clear()
         relockAll()
     }
 
@@ -229,10 +251,10 @@ object AppSessionManager {
         if (targetPackage.isEmpty()) return true
         val now = System.currentTimeMillis()
         val elapsed = now - lastLockLaunchTimestamp
-        if (isLockActivityShowing && activeLockTargetPackage == targetPackage && elapsed < 1500L) {
+        if (isLockActivityShowing && activeLockTargetPackage == targetPackage && elapsed < 2000L) {
             return true
         }
-        if (activeLockTargetPackage == targetPackage && elapsed < 800L) {
+        if (activeLockTargetPackage == targetPackage && elapsed < 1500L) {
             return true
         }
         return false
@@ -288,7 +310,7 @@ object AppSessionManager {
         val session = unlockedSessions[packageName] ?: return false
         val now = System.currentTimeMillis()
 
-        // If user left the app (minimized, switched away, on home screen, or recents):
+        // If user left the app (minimized to launcher or switched away):
         val leftTime = session.lastLeftTime
         if (leftTime != null) {
             val maxAllowedAwayMs = when (timeout) {
@@ -316,7 +338,7 @@ object AppSessionManager {
 
         // 1. Handle notification shade & system UI overlays
         if (isSystemUi(newPackage)) {
-            // Only keep alive if user was already in a protected app, not when user is on home screen/recents
+            // Keep active protected app alive while notification shade or volume panel is showing
             if (!wasPreviousOnLauncher) {
                 lastActiveLockedPackage?.let { activePkg ->
                     keepAlive(activePkg)
@@ -332,7 +354,7 @@ object AppSessionManager {
             previousForegroundPackage = oldPackage
             currentForegroundPackage = newPackage
 
-            // Leaving previous package: mark its lastLeftTime and notify SessionManager of minimization
+            // Leaving previous package: mark its lastLeftTime
             if (oldPackage != null && oldPackage != newPackage) {
                 unlockedSessions[oldPackage]?.let { oldSession ->
                     if (oldSession.lastLeftTime == null) {
@@ -340,17 +362,17 @@ object AppSessionManager {
                     }
                 }
                 com.example.security.SessionManager.onAppMinimized(oldPackage, now)
-                if (timeout == LockTimeout.IMMEDIATELY && isPackageProtected(oldPackage)) {
-                    relockApp(oldPackage)
-                }
             }
 
             if (isLauncher(newPackage) || isRecents(newPackage)) {
                 wasPreviousOnLauncher = true
-                // Leaving to Launcher or Recent Apps: immediately relock any protected app
-                oldPackage?.let {
-                    if (isPackageProtected(it)) {
-                        relockApp(it)
+                // Only force immediate relock when configured for IMMEDIATE timeout;
+                // otherwise lastLeftTime already tracks the elapsed away duration cleanly.
+                if (timeout == LockTimeout.IMMEDIATELY) {
+                    oldPackage?.let {
+                        if (isPackageProtected(it)) {
+                            relockApp(it, force = true)
+                        }
                     }
                 }
                 lastActiveLockedPackage = null
@@ -359,35 +381,27 @@ object AppSessionManager {
                 if (isPackageProtected(newPackage)) {
                     val session = unlockedSessions[newPackage]
                     if (session != null) {
-                        // Check if session has expired while away or inactive:
-                        if (!isTemporarilyUnlocked(newPackage, timeout)) {
-                            // User returned to app later after timeout -> Relock immediately!
-                            relockApp(newPackage)
-                        } else {
-                            // Still within valid unlock window: refresh active time
+                        if (isTemporarilyUnlocked(newPackage, timeout)) {
+                            // Valid session: refresh active time and clear leftTime!
                             session.lastActiveTime = now
                             session.lastLeftTime = null
                             lastActiveLockedPackage = newPackage
+                        } else {
+                            // Genuinely expired session after being away: relock
+                            relockApp(newPackage, force = true)
                         }
                     }
                 }
             }
         } else {
-            // Same package continues in foreground: check if session expired due to timeout
+            // Same package continues in foreground: keep alive!
             if (isPackageProtected(newPackage)) {
-                val session = unlockedSessions[newPackage]
-                if (session != null) {
-                    if (!isTemporarilyUnlocked(newPackage, timeout)) {
-                        relockApp(newPackage)
-                    } else {
-                        keepAlive(newPackage)
-                    }
-                }
+                keepAlive(newPackage)
             }
         }
     }
 
-    fun relockApp(packageName: String) {
+    fun relockApp(packageName: String, force: Boolean = false) {
         unlockedSessions.remove(packageName)
         com.example.security.SessionManager.invalidateSession(packageName)
         if (lastActiveLockedPackage == packageName) {

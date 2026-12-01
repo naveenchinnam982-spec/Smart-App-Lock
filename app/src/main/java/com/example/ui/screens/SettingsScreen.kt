@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +43,12 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import com.example.service.AppMonitorService
+import com.example.ui.components.AdminUpdateConsoleDialog
+import com.example.ui.components.UpdateNotificationDialog
+import com.example.data.model.UpdateScenario
+import com.example.data.model.UpdateCheckResult
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +66,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,6 +74,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,6 +101,7 @@ import com.example.data.repository.AppRepository
 import com.example.security.BiometricHelper
 import com.example.security.IntruderCaptureHelper
 import com.example.security.SecurityManager
+import com.example.utils.PermissionUtils
 import kotlinx.coroutines.launch
 
 @Composable
@@ -102,15 +115,17 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val preferences = repository.preferences
     val coroutineScope = rememberCoroutineScope()
 
-    var isBiometricEnabled by remember { mutableStateOf(preferences.isBiometricEnabled()) }
+    val isBiometricEnabled by preferences.biometricEnabledFlow.collectAsState()
     var currentTimeout by remember { mutableStateOf(preferences.getLockTimeout()) }
     val themeMode by preferences.themeModeFlow.collectAsState()
     val authMethod by preferences.authMethodFlow.collectAsState()
 
     var isIntruderDetectionActive by remember { mutableStateOf(preferences.isIntruderDetectionEnabled()) }
+    var hasCameraPermission by remember { mutableStateOf(IntruderCaptureHelper.hasCameraPermission(context)) }
     var maxFailedThreshold by remember { mutableIntStateOf(preferences.getMaxFailedBeforeCapture()) }
 
     var showChangePinDialog by remember { mutableStateOf(false) }
@@ -120,12 +135,33 @@ fun SettingsScreen(
     var showThemeDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showAdminConsole by remember { mutableStateOf(false) }
 
     var isAutoUpdateEnabled by remember { mutableStateOf(preferences.isAutoUpdateEnabled()) }
     var appVersion by remember { mutableStateOf(preferences.getAppVersion()) }
     var lastCheckedTime by remember { mutableStateOf(preferences.getLastUpdateCheck()) }
 
-    val biometricAvailability = BiometricHelper.checkAvailability(context)
+    var biometricAvailability by remember { mutableStateOf(BiometricHelper.checkAvailability(context)) }
+    val isBiometricHardwareAvailable = biometricAvailability == BiometricHelper.BiometricAvailability.AVAILABLE
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        isIntruderDetectionActive = granted
+        preferences.setIntruderDetectionEnabled(granted)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                biometricAvailability = BiometricHelper.checkAvailability(context)
+                hasCameraPermission = IntruderCaptureHelper.hasCameraPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -203,17 +239,34 @@ fun SettingsScreen(
                 SettingsToggleItem(
                     title = "Biometric Authentication",
                     subtitle = when (biometricAvailability) {
-                        BiometricHelper.BiometricAvailability.AVAILABLE -> "Fast fingerprint unlock enabled"
-                        BiometricHelper.BiometricAvailability.NOT_ENROLLED -> "Fingerprint scanner & device biometrics enabled"
-                        else -> "Fingerprint sensor unlock enabled"
+                        BiometricHelper.BiometricAvailability.AVAILABLE ->
+                            "Use ${BiometricHelper.getBiometricTypeLabel(context)} to unlock apps"
+                        BiometricHelper.BiometricAvailability.NOT_ENROLLED ->
+                            "No fingerprint or biometric enrolled — tap here to open Android Security Settings"
+                        else -> "Biometric hardware is unavailable on this device"
                     },
                     icon = Icons.Default.Fingerprint,
-                    checked = isBiometricEnabled,
-                    enabled = true,
+                    checked = isBiometricEnabled && isBiometricHardwareAvailable,
+                    enabled = isBiometricHardwareAvailable,
                     onCheckedChange = { checked ->
-                        isBiometricEnabled = checked
                         preferences.setBiometricEnabled(checked)
+                        if (checked) {
+                            when (authMethod) {
+                                AuthMethod.PIN -> preferences.setAuthMethod(AuthMethod.BIOMETRIC_PIN)
+                                AuthMethod.PATTERN -> preferences.setAuthMethod(AuthMethod.BIOMETRIC_PATTERN)
+                                else -> {}
+                            }
+                        } else {
+                            when (authMethod) {
+                                AuthMethod.BIOMETRIC_PIN -> preferences.setAuthMethod(AuthMethod.PIN)
+                                AuthMethod.BIOMETRIC_PATTERN -> preferences.setAuthMethod(AuthMethod.PATTERN)
+                                else -> {}
+                            }
+                        }
                     },
+                    onCardClick = if (biometricAvailability == BiometricHelper.BiometricAvailability.NOT_ENROLLED) {
+                        { PermissionUtils.openBiometricEnrollSettings(context) }
+                    } else null,
                     tag = "biometric_toggle_item"
                 )
 
@@ -245,17 +298,27 @@ fun SettingsScreen(
 
                 SettingsToggleItem(
                     title = "Intruder Selfie Capture",
-                    subtitle = if (IntruderCaptureHelper.hasCameraPermission(context)) {
+                    subtitle = if (hasCameraPermission) {
                         "Captures front-camera photo after repeated wrong attempts"
                     } else {
-                        "Requires camera permission to capture photo"
+                        "Tap switch to grant Camera permission for intruder snapshots"
                     },
                     icon = Icons.Default.CameraAlt,
-                    checked = isIntruderDetectionActive,
+                    checked = isIntruderDetectionActive && hasCameraPermission,
                     enabled = true,
                     onCheckedChange = { checked ->
-                        isIntruderDetectionActive = checked
-                        preferences.setIntruderDetectionEnabled(checked)
+                        if (checked) {
+                            if (IntruderCaptureHelper.hasCameraPermission(context)) {
+                                hasCameraPermission = true
+                                isIntruderDetectionActive = true
+                                preferences.setIntruderDetectionEnabled(true)
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        } else {
+                            isIntruderDetectionActive = false
+                            preferences.setIntruderDetectionEnabled(false)
+                        }
                     },
                     tag = "intruder_detection_toggle"
                 )
@@ -354,6 +417,14 @@ fun SettingsScreen(
                     tag = "check_update_item"
                 )
 
+                SettingsItem(
+                    title = "Developer & Admin Update Console",
+                    subtitle = "Publish new versions, manage release notes & test update scenarios",
+                    icon = Icons.Default.AdminPanelSettings,
+                    onClick = { showAdminConsole = true },
+                    tag = "admin_update_console_item"
+                )
+
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // SECTION: Share & Community
@@ -400,7 +471,7 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = "App Lock Pro v1.2",
+                                text = "App Lock v$appVersion",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -427,28 +498,25 @@ fun SettingsScreen(
             text = {
                 Column {
                     AuthMethod.entries.forEach { method ->
+                        val applyMethod = {
+                            preferences.setAuthMethod(method)
+                            val wantsBiometric = method == AuthMethod.BIOMETRIC_PIN || method == AuthMethod.BIOMETRIC_PATTERN
+                            preferences.setBiometricEnabled(wantsBiometric && isBiometricHardwareAvailable)
+                            showAuthMethodDialog = false
+                            if ((method == AuthMethod.PATTERN || method == AuthMethod.BIOMETRIC_PATTERN) && !preferences.hasPattern()) {
+                                onNavigateToCreatePattern()
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    preferences.setAuthMethod(method)
-                                    showAuthMethodDialog = false
-                                    if ((method == AuthMethod.PATTERN || method == AuthMethod.BIOMETRIC_PATTERN) && !preferences.hasPattern()) {
-                                        onNavigateToCreatePattern()
-                                    }
-                                }
+                                .clickable { applyMethod() }
                                 .padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
                                 selected = authMethod == method,
-                                onClick = {
-                                    preferences.setAuthMethod(method)
-                                    showAuthMethodDialog = false
-                                    if ((method == AuthMethod.PATTERN || method == AuthMethod.BIOMETRIC_PATTERN) && !preferences.hasPattern()) {
-                                        onNavigateToCreatePattern()
-                                    }
-                                }
+                                onClick = applyMethod
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
@@ -645,6 +713,18 @@ fun SettingsScreen(
             }
         )
     }
+
+    // Developer & Administrator Update Management Console
+    if (showAdminConsole) {
+        AdminUpdateConsoleDialog(
+            preferences = preferences,
+            onDismiss = { showAdminConsole = false },
+            onManifestUpdated = {
+                appVersion = preferences.getAppVersion()
+                lastCheckedTime = preferences.getLastUpdateCheck()
+            }
+        )
+    }
 }
 
 @Composable
@@ -730,10 +810,14 @@ private fun SettingsToggleItem(
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    onCardClick: (() -> Unit)? = null,
     tag: String
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth().testTag(tag),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(tag)
+            .then(if (onCardClick != null) Modifier.clickable(onClick = onCardClick) else Modifier),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
@@ -970,195 +1054,117 @@ fun AppUpdateDialog(
     onDismiss: () -> Unit,
     onVersionUpdated: (String) -> Unit
 ) {
-    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     var isChecking by remember { mutableStateOf(true) }
-    var updateInfo by remember { mutableStateOf<AppUpdateManager.UpdateInfo?>(null) }
-    var isUpdating by remember { mutableStateOf(false) }
-    var updateProgress by remember { mutableStateOf(0f) }
-    var updateSuccess by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(600L)
-        val info = AppUpdateManager.checkForUpdates(preferences)
-        updateInfo = info
+        val result = AppUpdateManager.checkRemoteUpdate(
+            context = context,
+            preferences = preferences,
+            isAutomaticCheck = false // Forced user check: bypasses throttle
+        )
+        updateResult = result
         isChecking = false
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!isUpdating) onDismiss() },
-        icon = {
-            Icon(
-                imageVector = Icons.Default.SystemUpdate,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(32.dp)
-            )
-        },
-        title = {
-            Text(
-                text = if (isChecking) "Checking for Updates..."
-                       else if (updateSuccess) "Update Successful!"
-                       else if (updateInfo?.isUpdateAvailable == true) "New Version Available"
-                       else "App Lock is Up to Date",
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (isChecking) {
+    if (isChecking) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "Checking for Updates...",
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)))
                     Text(
-                        text = "Contacting update channel and checking for new security definitions...",
+                        text = "Contacting remote version service and checking for new security definitions...",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
-                } else if (updateSuccess) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = Color(0xFF10B981),
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "App Lock has been automatically updated to v${AppUpdateManager.LATEST_SERVER_VERSION}!",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                    }
-                } else if (updateInfo?.isUpdateAvailable == true) {
-                    val info = updateInfo!!
-                    Card(
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = "Version ${info.latestVersion} (${info.releaseDate})",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                Text(
-                                    text = "Download size: ${info.sizeString} • Critical Security Patch",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = "What's New in this update:",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-
-                    info.releaseNotes.forEach { note ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CheckCircle,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = note,
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    if (isUpdating) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { updateProgress },
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp))
-                        )
-                        Text(
-                            text = "Downloading & applying update... ${(updateProgress * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = Color(0xFF10B981),
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "You are on the latest version",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                text = "Version ${preferences.getAppVersion()} is up to date with real-time automatic protection.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
                 }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    } else if (updateResult != null && updateResult!!.scenario != UpdateScenario.NONE && updateResult!!.manifest != null) {
+        // Delegate to UpdateNotificationDialog for Scenario A (Optional) or Scenario B (Critical)
+        UpdateNotificationDialog(
+            manifest = updateResult!!.manifest!!,
+            scenario = updateResult!!.scenario,
+            preferences = preferences,
+            onDismiss = onDismiss,
+            onUpdateComplete = { newVersion ->
+                onVersionUpdated(newVersion)
             }
-        },
-        confirmButton = {
-            if (!isChecking && !updateSuccess && updateInfo?.isUpdateAvailable == true && !isUpdating) {
-                Button(
-                    onClick = {
-                        isUpdating = true
-                        coroutineScope.launch {
-                            AppUpdateManager.performUpdate(
-                                preferences = preferences,
-                                onProgress = { updateProgress = it }
-                            )
-                            isUpdating = false
-                            updateSuccess = true
-                            onVersionUpdated(AppUpdateManager.LATEST_SERVER_VERSION)
-                        }
-                    },
-                    modifier = Modifier.testTag("apply_update_button")
+        )
+    } else {
+        // Scenario C: Already up to date
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = Color(0xFF10B981),
+                    modifier = Modifier.size(36.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "App Lock is Up to Date",
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("Update Now")
+                    Text(
+                        text = "Version ${preferences.getAppVersion()} is the latest release.",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Automatic background update checking is active. You will be automatically notified whenever a new version is published.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 }
-            } else if (updateSuccess || updateInfo?.isUpdateAvailable == false) {
+            },
+            confirmButton = {
                 Button(
                     onClick = onDismiss,
                     modifier = Modifier.testTag("update_done_button")
                 ) {
                     Text("Done")
                 }
-            }
-        },
-        dismissButton = {
-            if (!isUpdating && !updateSuccess && updateInfo?.isUpdateAvailable == true) {
-                TextButton(onClick = onDismiss) {
-                    Text("Later")
-                }
-            }
-        },
-        shape = RoundedCornerShape(20.dp)
-    )
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
 }
+

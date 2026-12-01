@@ -21,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -71,6 +73,8 @@ fun PrivacyCenterScreen(
 
     var hasUsageAccess by remember { mutableStateOf(PermissionUtils.hasUsageAccessPermission(context)) }
     var hasOverlay by remember { mutableStateOf(PermissionUtils.hasOverlayPermission(context)) }
+    var hasAccessibility by remember { mutableStateOf(PermissionUtils.isAccessibilityServiceEnabled(context)) }
+    var isBatteryExempt by remember { mutableStateOf(PermissionUtils.isIgnoringBatteryOptimizations(context)) }
     var hasCamera by remember { mutableStateOf(IntruderCaptureHelper.hasCameraPermission(context)) }
     var hasNotification by remember { mutableStateOf(PermissionUtils.hasNotificationPermission(context)) }
 
@@ -79,6 +83,8 @@ fun PrivacyCenterScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasUsageAccess = PermissionUtils.hasUsageAccessPermission(context)
                 hasOverlay = PermissionUtils.hasOverlayPermission(context)
+                hasAccessibility = PermissionUtils.isAccessibilityServiceEnabled(context)
+                isBatteryExempt = PermissionUtils.isIgnoringBatteryOptimizations(context)
                 hasCamera = IntruderCaptureHelper.hasCameraPermission(context)
                 hasNotification = PermissionUtils.hasNotificationPermission(context)
             }
@@ -160,16 +166,34 @@ fun PrivacyCenterScreen(
                     onOpenSettings = { PermissionUtils.openOverlaySettings(context) }
                 )
 
-                // 3. Camera (Intruder Detection)
+                // 3. Accessibility Service (Optional Instant Detection)
+                PermissionAuditCard(
+                    title = "Accessibility Service (Instant Lock)",
+                    purpose = "Optional fast foreground detection with minimal battery impact on modern Android devices",
+                    isGranted = hasAccessibility,
+                    icon = Icons.Default.AccessibilityNew,
+                    onOpenSettings = { PermissionUtils.openAccessibilitySettings(context) }
+                )
+
+                // 4. Battery Optimization Exemption
+                PermissionAuditCard(
+                    title = "Unrestricted Battery Usage",
+                    purpose = "Prevents Android OEM power managers from killing App Lock monitoring in the background",
+                    isGranted = isBatteryExempt,
+                    icon = Icons.Default.BatteryChargingFull,
+                    onOpenSettings = { PermissionUtils.openBatteryOptimizationSettings(context) }
+                )
+
+                // 5. Camera (Intruder Detection)
                 PermissionAuditCard(
                     title = "Camera (Intruder Detection)",
                     purpose = "Captures a front-camera snapshot when unauthorized unlock attempts occur",
                     isGranted = hasCamera,
                     icon = Icons.Default.CameraAlt,
-                    onOpenSettings = { PermissionUtils.openNotificationSettings(context) }
+                    onOpenSettings = { PermissionUtils.openAppDetailsSettings(context) }
                 )
 
-                // 4. Notifications
+                // 6. Notifications
                 PermissionAuditCard(
                     title = "Notifications",
                     purpose = "Maintains persistent background service and provides quick emergency lock controls",

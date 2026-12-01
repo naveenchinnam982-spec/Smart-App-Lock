@@ -109,6 +109,14 @@ class AppAccessibilityService : AccessibilityService() {
                 AppSessionManager.syncProtectedPackages(list.map { it.packageName })
             }
         }
+
+        // Synchronize scheduled app lock candidates in real time
+        serviceScope.launch {
+            db.lockedAppDao().getAllSchedules().collect { schedules ->
+                val enabledPkgs = schedules.filter { it.isEnabled }.map { it.packageName }
+                AppSessionManager.syncScheduledCandidatePackages(enabledPkgs)
+            }
+        }
     }
 
     private fun initDependencies() {
@@ -144,8 +152,10 @@ class AppAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Only process if the package is actually protected
-        if (!AppSessionManager.isPackageProtected(targetPackage)) {
+        // Only process if the package is explicitly locked or has an enabled schedule
+        if (!AppSessionManager.isPackageProtected(targetPackage) &&
+            !AppSessionManager.hasScheduledCandidate(targetPackage)
+        ) {
             AppSessionManager.onForegroundPackageChanged(targetPackage, preferences.getLockTimeout(), packageName)
             return
         }
@@ -220,7 +230,18 @@ class AppAccessibilityService : AccessibilityService() {
     private suspend fun checkAndLockPackage(targetPackage: String) {
         if (targetPackage == packageName) return
         if (AppSessionManager.isSystemUi(targetPackage) || AppSessionManager.isLauncher(targetPackage)) return
-        if (!AppSessionManager.isPackageProtected(targetPackage)) return
+
+        val isScheduledNow = if (AppSessionManager.hasScheduledCandidate(targetPackage)) {
+            repository.isPackageScheduledToLock(targetPackage)
+        } else {
+            false
+        }
+        AppSessionManager.setScheduledLockActive(targetPackage, isScheduledNow)
+
+        if (!AppSessionManager.isPackageProtected(targetPackage)) {
+            AppSessionManager.onForegroundPackageChanged(targetPackage, preferences.getLockTimeout(), packageName)
+            return
+        }
 
         val globalLockTimeout = preferences.getLockTimeout()
         val lockedEntity = db.lockedAppDao().getLockedApp(targetPackage)
@@ -275,18 +296,26 @@ class AppAccessibilityService : AccessibilityService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // Layer 1: Background activity start via PendingIntent
+        // Layer 1: Background activity start via PendingIntent; only fall back to Layer 2 if it fails
+        var launched = false
         try {
             fullScreenPendingIntent.send(this, 0, null, null, null, null, activityOptions)
-        } catch (_: Exception) {}
+            launched = true
+        } catch (e: Exception) {
+            android.util.Log.w("AppAccessibilityService", "PendingIntent launch failed, trying startActivity", e)
+        }
 
-        // Layer 2: Standard startActivity
-        try {
-            startActivity(intent, activityOptions)
-        } catch (_: Exception) {
+        if (!launched) {
             try {
-                startActivity(intent)
-            } catch (_: Exception) {}
+                startActivity(intent, activityOptions)
+            } catch (_: Exception) {
+                try {
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    android.util.Log.w("AppAccessibilityService", "Fallback startActivity failed", e)
+                    AppSessionManager.recordLockDismissed()
+                }
+            }
         }
     }
 

@@ -8,21 +8,48 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
+
+/**
+ * Pure helper utilities for 3x3 Android pattern grid geometry and intermediate dot interpolation.
+ */
+object PatternGridUtils {
+    /**
+     * When dragging directly across an intermediate dot on the 3x3 grid (e.g. 0->2 passes over 1,
+     * 0->8 passes over 4, 2->6 passes over 4), returns that middle dot index; otherwise null.
+     */
+    fun getIntermediateDot(from: Int, to: Int): Int? {
+        if (from !in 0..8 || to !in 0..8 || from == to) return null
+        val fromRow = from / 3
+        val fromCol = from % 3
+        val toRow = to / 3
+        val toCol = to % 3
+        val dRow = toRow - fromRow
+        val dCol = toCol - fromCol
+        if (dRow % 2 == 0 && dCol % 2 == 0) {
+            val midRow = (fromRow + toRow) / 2
+            val midCol = (fromCol + toCol) / 2
+            return midRow * 3 + midCol
+        }
+        return null
+    }
+}
 
 @Composable
 fun PatternPad(
@@ -41,6 +68,17 @@ fun PatternPad(
 
     val selectedDots = remember { mutableStateListOf<Int>() }
     var currentTouchPos by remember { mutableStateOf<Offset?>(null) }
+    var completionCounter by remember { mutableIntStateOf(0) }
+
+    // Automatically clear drawn dots shortly after completion or error so the pad stays clean
+    LaunchedEffect(completionCounter, isError) {
+        if (completionCounter > 0 && selectedDots.isNotEmpty() && currentTouchPos == null) {
+            delay(if (isError) 550L else 280L)
+            if (currentTouchPos == null) {
+                selectedDots.clear()
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -71,14 +109,26 @@ fun PatternPad(
 
                             val dot = getTouchedDot(offset, size.width.toFloat(), size.height.toFloat())
                             if (dot != null && !selectedDots.contains(dot)) {
+                                // Standard Android pattern interpolation: include skipped middle dot
+                                selectedDots.lastOrNull()?.let { prev ->
+                                    val mid = PatternGridUtils.getIntermediateDot(prev, dot)
+                                    if (mid != null && !selectedDots.contains(mid)) {
+                                        selectedDots.add(mid)
+                                    }
+                                }
                                 selectedDots.add(dot)
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         },
                         onDragEnd = {
                             currentTouchPos = null
-                            if (selectedDots.isNotEmpty()) {
-                                onPatternComplete(selectedDots.toList())
+                            if (selectedDots.size >= 2) {
+                                val completed = selectedDots.toList()
+                                completionCounter++
+                                onPatternComplete(completed)
+                            } else {
+                                // Ignore accidental single-dot tap
+                                selectedDots.clear()
                             }
                         },
                         onDragCancel = {
@@ -138,13 +188,11 @@ fun PatternPad(
                 val isSelected = selectedDots.contains(i)
 
                 if (isSelected) {
-                    // Outer subtle circular aura
                     drawCircle(
                         color = activeDotColor.copy(alpha = 0.25f),
                         radius = outerGlowRadius,
                         center = center
                     )
-                    // Inner glowing dot
                     drawCircle(
                         color = activeDotColor,
                         radius = dotRadius * 1.35f,
@@ -165,7 +213,7 @@ fun PatternPad(
 private fun getTouchedDot(offset: Offset, width: Float, height: Float): Int? {
     val cellWidth = width / 3f
     val cellHeight = height / 3f
-    val hitRadius = (cellWidth.coerceAtMost(cellHeight) * 0.4f)
+    val hitRadius = (cellWidth.coerceAtMost(cellHeight) * 0.36f)
 
     for (row in 0..2) {
         for (col in 0..2) {

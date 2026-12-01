@@ -154,6 +154,14 @@ class AppMonitorService : Service() {
             }
         }
 
+        // Keep scheduled app lock candidates synchronized
+        serviceScope.launch {
+            db.lockedAppDao().getAllSchedules().collect { schedules ->
+                val enabledPkgs = schedules.filter { it.isEnabled }.map { it.packageName }
+                AppSessionManager.syncScheduledCandidatePackages(enabledPkgs)
+            }
+        }
+
         startMonitoring()
     }
 
@@ -184,14 +192,20 @@ class AppMonitorService : Service() {
         monitorJob = serviceScope.launch {
             while (isActive) {
                 try {
-                    // Adaptive polling: When AccessibilityService is actively capturing 0ms window events,
-                    // monitor service drops to low-overhead 1200ms background heartbeat.
-                    // When AccessibilityService is not enabled, polls at smooth 500ms intervals.
-                    val interval = if (AppAccessibilityService.isRunning) 1200L else 500L
+                    // Adaptive battery-friendly polling:
+                    // - Accessibility active: low-overhead 2000ms heartbeat (Accessibility handles 0ms detection)
+                    // - Usage Access revoked or screen off: slow 3000ms backoff to conserve battery
+                    // - Active Usage Access fallback: 500ms responsive interval
+                    val interval = when {
+                        AppAccessibilityService.isRunning -> 2000L
+                        !powerManager.isInteractive || !PermissionUtils.hasUsageAccessPermission(this@AppMonitorService) -> 3000L
+                        else -> 500L
+                    }
                     delay(interval)
                     checkForegroundApp()
-                } catch (_: Exception) {
-                    delay(1000L)
+                } catch (e: Exception) {
+                    android.util.Log.w("AppMonitorService", "Monitor cycle error", e)
+                    delay(1500L)
                 }
             }
         }
@@ -199,6 +213,12 @@ class AppMonitorService : Service() {
 
     private suspend fun checkForegroundApp() {
         if (!preferences.isServiceEnabled()) {
+            return
+        }
+
+        // When Accessibility Service is active, it receives 0ms real-time window events.
+        // Avoid polling delayed UsageStatsManager events that can conflict or cause race conditions.
+        if (AppAccessibilityService.isRunning) {
             return
         }
 
@@ -239,7 +259,13 @@ class AppMonitorService : Service() {
             return
         }
 
-        // Check if package is actually protected
+        // Check active time schedules if candidate exists
+        if (AppSessionManager.hasScheduledCandidate(foregroundPkg)) {
+            val isScheduledNow = repository.isPackageScheduledToLock(foregroundPkg)
+            AppSessionManager.setScheduledLockActive(foregroundPkg, isScheduledNow)
+        }
+
+        // Check if package is actually protected (explicitly locked or scheduled now)
         if (!AppSessionManager.isPackageProtected(foregroundPkg)) {
             AppSessionManager.onForegroundPackageChanged(foregroundPkg, preferences.getLockTimeout(), packageName)
             return
@@ -344,33 +370,54 @@ class AppMonitorService : Service() {
         )
 
         // Layer 1: Direct PendingIntent launch with background activity start permission
+        var launched = false
         try {
             fullScreenPendingIntent.send(this, 0, null, null, null, null, activityOptions)
-        } catch (_: Exception) {}
-
-        // Layer 2: Standard startActivity launch
-        try {
-            startActivity(intent, activityOptions)
-        } catch (_: Exception) {
-            try {
-                startActivity(intent)
-            } catch (_: Exception) {}
+            launched = true
+        } catch (e: Exception) {
+            android.util.Log.w("AppMonitorService", "PendingIntent launch failed, trying startActivity", e)
         }
 
-        // Layer 3: High-priority full-screen intent notification fallback
-        try {
-            val fullScreenNotification = NotificationCompat.Builder(this, NOTIFICATION_LOCK_OVERLAY_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_foreground)
-                .setContentTitle("🔒 App Locked")
-                .setContentText("Verify identity to access $targetPackage")
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_ALARM)
-                .setFullScreenIntent(fullScreenPendingIntent, true)
-                .setAutoCancel(true)
-                .build()
+        // Layer 2: Standard startActivity fallback only if Layer 1 failed
+        if (!launched) {
+            try {
+                startActivity(intent, activityOptions)
+                launched = true
+            } catch (_: Exception) {
+                try {
+                    startActivity(intent)
+                    launched = true
+                } catch (e: Exception) {
+                    android.util.Log.w("AppMonitorService", "startActivity launch failed, falling back to full-screen intent", e)
+                }
+            }
+        }
 
-            notificationManager.notify(NOTIFICATION_LOCK_OVERLAY_ID, fullScreenNotification)
-        } catch (_: Exception) {}
+        // Layer 3: High-priority full-screen intent notification fallback only if direct launches failed
+        if (!launched) {
+            try {
+                val appLabel = try {
+                    val info = packageManager.getApplicationInfo(targetPackage, 0)
+                    packageManager.getApplicationLabel(info).toString()
+                } catch (_: Exception) {
+                    "Protected App"
+                }
+                val fullScreenNotification = NotificationCompat.Builder(this, NOTIFICATION_LOCK_OVERLAY_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .setContentTitle("App Locked")
+                    .setContentText("Verify identity to open $appLabel")
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setFullScreenIntent(fullScreenPendingIntent, true)
+                    .setAutoCancel(true)
+                    .build()
+
+                notificationManager.notify(NOTIFICATION_LOCK_OVERLAY_ID, fullScreenNotification)
+            } catch (e: Exception) {
+                android.util.Log.w("AppMonitorService", "Full-screen fallback notification failed", e)
+                AppSessionManager.recordLockDismissed()
+            }
+        }
     }
 
     private fun createNotificationChannels() {

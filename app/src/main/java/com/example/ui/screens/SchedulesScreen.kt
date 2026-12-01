@@ -307,7 +307,8 @@ private fun AddScheduleDialog(
     onDismiss: () -> Unit,
     onAdd: (LockScheduleEntity) -> Unit
 ) {
-    var selectedApp by remember { mutableStateOf(apps.firstOrNull()) }
+    val selectableApps = remember(apps) { apps.filter { !it.isCriticalSystemApp } }
+    var selectedApp by remember(selectableApps) { mutableStateOf(selectableApps.firstOrNull()) }
     var startHour by remember { mutableIntStateOf(22) } // 10 PM
     var startMinute by remember { mutableIntStateOf(0) }
     var endHour by remember { mutableIntStateOf(7) } // 7 AM
@@ -348,7 +349,7 @@ private fun AddScheduleDialog(
                 // Select Application
                 Text("Select Application", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
                 LazyColumn(modifier = Modifier.height(140.dp)) {
-                    items(apps.filter { !it.isCriticalSystemApp }) { app ->
+                    items(selectableApps, key = { it.packageName }) { app ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -371,34 +372,29 @@ private fun AddScheduleDialog(
                     }
                 }
 
-                // Time Range
+                // Time Range with responsive Hour & 15-min steppers
                 Text("Lock Timing", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedTextField(
-                        value = String.format(Locale.getDefault(), "%02d:%02d", startHour, startMinute),
-                        onValueChange = {},
-                        label = { Text("Start Time") },
-                        readOnly = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                // Cycle time for ease of prototype selection
-                                startHour = (startHour + 1) % 24
-                            }
+                    TimeStepperCard(
+                        label = "Start Time",
+                        hour = startHour,
+                        minute = startMinute,
+                        onHourChange = { delta -> startHour = (startHour + delta + 24) % 24 },
+                        onMinuteStep = { startMinute = (startMinute + 15) % 60 },
+                        modifier = Modifier.weight(1f),
+                        testTagPrefix = "schedule_start"
                     )
-                    OutlinedTextField(
-                        value = String.format(Locale.getDefault(), "%02d:%02d", endHour, endMinute),
-                        onValueChange = {},
-                        label = { Text("End Time") },
-                        readOnly = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                endHour = (endHour + 1) % 24
-                            }
+                    TimeStepperCard(
+                        label = "End Time",
+                        hour = endHour,
+                        minute = endMinute,
+                        onHourChange = { delta -> endHour = (endHour + delta + 24) % 24 },
+                        onMinuteStep = { endMinute = (endMinute + 15) % 60 },
+                        modifier = Modifier.weight(1f),
+                        testTagPrefix = "schedule_end"
                     )
                 }
 
@@ -452,4 +448,74 @@ private fun AddScheduleDialog(
         },
         shape = RoundedCornerShape(20.dp)
     )
+}
+
+@Composable
+private fun TimeStepperCard(
+    label: String,
+    hour: Int,
+    minute: Int,
+    onHourChange: (Int) -> Unit,
+    onMinuteStep: () -> Unit,
+    testTagPrefix: String,
+    modifier: Modifier = Modifier
+) {
+    val ampm = if (hour >= 12) "PM" else "AM"
+    val h12 = if (hour == 0) 12 else if (hour > 12) hour - 12 else hour
+    val formatted = String.format(Locale.getDefault(), "%d:%02d %s", h12, minute, ampm)
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = formatted,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { onHourChange(-1) },
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("${testTagPrefix}_minus_hr")
+                ) {
+                    Text("-1h", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                }
+                TextButton(
+                    onClick = { onHourChange(1) },
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("${testTagPrefix}_plus_hr")
+                ) {
+                    Text("+1h", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                }
+                TextButton(
+                    onClick = onMinuteStep,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("${testTagPrefix}_plus_min")
+                ) {
+                    Text("+15m", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                }
+            }
+        }
+    }
 }

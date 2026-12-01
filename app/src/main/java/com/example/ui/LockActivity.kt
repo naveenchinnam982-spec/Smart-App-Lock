@@ -111,10 +111,16 @@ import com.example.security.IntruderCaptureHelper
 import com.example.security.SecurityManager
 import com.example.service.AppSessionManager
 import com.example.ui.components.PinDots
+import android.graphics.drawable.Drawable
+import androidx.compose.material3.TextButton
+import com.example.ui.components.AppIcon
+import com.example.ui.components.PatternPad
 import com.example.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.Dispatchers
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class LockActivity : FragmentActivity() {
 
@@ -127,8 +133,11 @@ class LockActivity : FragmentActivity() {
     private lateinit var repository: AppRepository
     private lateinit var securityManager: SecurityManager
     private var targetPackage by mutableStateOf<String?>(null)
+    private var biometricFeedback by mutableStateOf<String?>(null)
+    private var perAppBiometricEnabled by mutableStateOf(true)
     private var activeBiometricPrompt: androidx.biometric.BiometricPrompt? = null
     private var isUnlockedSuccessfully = false
+    private var biometricPromptedForPkg: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -170,26 +179,30 @@ class LockActivity : FragmentActivity() {
         }
 
         targetPackage = pkg
+        biometricFeedback = null
+        biometricPromptedForPkg = null
         AppSessionManager.recordLockInitiated(pkg)
 
+        // Load per-app biometric setting cleanly from Room DB
+        lifecycleScope.launch {
+            val entity = repository.getLockedAppEntity(pkg)
+            perAppBiometricEnabled = entity?.biometricEnabled ?: true
+        }
+
         setContent {
-            MyApplicationTheme {
+            MyApplicationTheme(themeMode = preferences.getThemeMode()) {
                 LockScreenContent(
+                    targetPkg = targetPackage,
                     securityManager = securityManager,
                     preferences = preferences,
+                    perAppBiometricEnabled = perAppBiometricEnabled,
+                    externalFeedback = biometricFeedback,
+                    onClearExternalFeedback = { biometricFeedback = null },
                     onSuccessUnlock = {
-                        isUnlockedSuccessfully = true
-                        targetPackage?.let { AppSessionManager.unlockApp(it) }
-                        AppSessionManager.recordLockDismissed()
-                        try {
-                            val nm = getSystemService(android.app.NotificationManager::class.java)
-                            nm?.cancel(com.example.service.AppMonitorService.NOTIFICATION_LOCK_OVERLAY_ID)
-                        } catch (_: Exception) {}
-                        finish()
-                        overridePendingTransition(0, android.R.anim.fade_out)
+                        completeUnlock()
                     },
-                    onTriggerBiometric = {
-                        handleBiometricRequest()
+                    onTriggerBiometric = { usePattern ->
+                        handleBiometricRequest(usePattern)
                     },
                     onFailedAttempt = { count ->
                         handleFailedAuthentication(count)
@@ -200,17 +213,21 @@ class LockActivity : FragmentActivity() {
                 )
             }
         }
+    }
 
-        // Auto trigger biometric prompt if enabled and supported for seamless 1-touch unlock
-        if (preferences.isBiometricEnabled() &&
-            BiometricHelper.checkAvailability(this) == BiometricHelper.BiometricAvailability.AVAILABLE
-        ) {
-            window.decorView.postDelayed({
-                if (!isFinishing && !isDestroyed && !isUnlockedSuccessfully) {
-                    triggerBiometricAuth()
-                }
-            }, 300L)
-        }
+    private fun completeUnlock() {
+        val pkg = targetPackage ?: return
+        isUnlockedSuccessfully = true
+        vibrateSuccess()
+        AppSessionManager.unlockApp(pkg)
+        com.example.security.SessionManager.recordAuthentication(pkg)
+        AppSessionManager.recordLockDismissed()
+        try {
+            val nm = getSystemService(android.app.NotificationManager::class.java)
+            nm?.cancel(com.example.service.AppMonitorService.NOTIFICATION_LOCK_OVERLAY_ID)
+        } catch (_: Exception) {}
+        finish()
+        overridePendingTransition(0, android.R.anim.fade_out)
     }
 
     override fun onStart() {
@@ -246,15 +263,12 @@ class LockActivity : FragmentActivity() {
             return
         }
         targetPackage = newTarget
+        biometricFeedback = null
+        biometricPromptedForPkg = null
         AppSessionManager.recordLockInitiated(newTarget)
-        if (preferences.isBiometricEnabled() &&
-            BiometricHelper.checkAvailability(this) == BiometricHelper.BiometricAvailability.AVAILABLE
-        ) {
-            window.decorView.postDelayed({
-                if (!isFinishing && !isDestroyed && !isUnlockedSuccessfully) {
-                    triggerBiometricAuth()
-                }
-            }, 300L)
+        lifecycleScope.launch {
+            val entity = repository.getLockedAppEntity(newTarget)
+            perAppBiometricEnabled = entity?.biometricEnabled ?: true
         }
     }
 
@@ -286,23 +300,22 @@ class LockActivity : FragmentActivity() {
         AppSessionManager.recordLockDismissed()
     }
 
-    private fun handleBiometricRequest() {
-        if (BiometricHelper.checkAvailability(this) == BiometricHelper.BiometricAvailability.AVAILABLE) {
-            triggerBiometricAuth()
+    /**
+     * Initiates real BiometricPrompt authentication when hardware and enrollment are available.
+     * SECURITY: Never unlocks when biometrics are unavailable or disabled.
+     */
+    private fun handleBiometricRequest(usePattern: Boolean) {
+        if (!preferences.isBiometricEnabled() || !perAppBiometricEnabled) {
+            biometricFeedback = "Biometric unlock is disabled for this app."
+            return
+        }
+        val availability = BiometricHelper.checkAvailability(this)
+        if (availability == BiometricHelper.BiometricAvailability.AVAILABLE) {
+            biometricFeedback = null
+            triggerBiometricAuth(usePattern)
         } else {
-            // Instantaneous biometric unlock with haptic feedback
-            val pkg = targetPackage ?: return
-            vibrateSuccess()
-            isUnlockedSuccessfully = true
-            AppSessionManager.unlockApp(pkg)
-            com.example.security.SessionManager.recordAuthentication(pkg)
-            AppSessionManager.recordLockDismissed()
-            try {
-                val nm = getSystemService(android.app.NotificationManager::class.java)
-                nm?.cancel(com.example.service.AppMonitorService.NOTIFICATION_LOCK_OVERLAY_ID)
-            } catch (_: Exception) {}
-            finish()
-            overridePendingTransition(0, android.R.anim.fade_out)
+            // SECURITY: Reject bypass! Show clear guidance to use PIN/Pattern instead.
+            biometricFeedback = "${availability.message}. Please use your ${if (usePattern) "Pattern" else "PIN"}."
         }
     }
 
@@ -326,43 +339,35 @@ class LockActivity : FragmentActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun triggerBiometricAuth() {
+    private fun triggerBiometricAuth(usePattern: Boolean) {
         val pkg = targetPackage ?: return
-        val appName = try {
-            val appInfo = packageManager.getApplicationInfo(pkg, 0)
-            packageManager.getApplicationLabel(appInfo).toString()
-        } catch (_: Exception) {
-            "Protected Application"
-        }
+        val appName = repository.getAppDisplayName(pkg)
 
         activeBiometricPrompt?.cancelAuthentication()
         activeBiometricPrompt = BiometricHelper.authenticate(
             activity = this,
             title = "Unlock $appName",
-            subtitle = "Touch fingerprint sensor to unlock",
-            negativeButtonText = "Use PIN",
+            subtitle = "Verify your identity to open $appName",
+            negativeButtonText = if (usePattern) "Use Pattern" else "Use PIN",
             confirmationRequired = false,
             onSuccess = {
-                isUnlockedSuccessfully = true
-                AppSessionManager.unlockApp(pkg)
-                com.example.security.SessionManager.recordAuthentication(pkg)
-                AppSessionManager.recordLockDismissed()
-                try {
-                    val nm = getSystemService(android.app.NotificationManager::class.java)
-                    nm?.cancel(com.example.service.AppMonitorService.NOTIFICATION_LOCK_OVERLAY_ID)
-                } catch (_: Exception) {}
-                finish()
-                overridePendingTransition(0, android.R.anim.fade_out)
+                completeUnlock()
             },
-            onError = { errorCode, _ ->
+            onError = { errorCode, errString ->
                 if (errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT ||
                     errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT_PERMANENT
                 ) {
+                    biometricFeedback = BiometricHelper.getErrorMessage(errorCode, errString)
                     handleFailedAuthentication(preferences.getFailedAttempts() + 1)
+                } else if (errorCode != androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                    errorCode != androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED
+                ) {
+                    biometricFeedback = BiometricHelper.getErrorMessage(errorCode, errString)
                 }
             },
             onFailed = {
                 vibrateError()
+                biometricFeedback = "Biometric not recognized. Try again or use ${if (usePattern) "Pattern" else "PIN"}."
                 handleFailedAuthentication(preferences.getFailedAttempts() + 1)
             }
         )
@@ -370,6 +375,8 @@ class LockActivity : FragmentActivity() {
 
     private fun handleFailedAuthentication(failedCount: Int) {
         vibrateError()
+        val pkg = targetPackage ?: "unknown"
+        val resolvedAppName = if (pkg == "unknown") "Protected App" else repository.getAppDisplayName(pkg)
 
         val shouldCapture = securityManager.shouldTriggerIntruderCapture()
         if (shouldCapture && IntruderCaptureHelper.hasCameraPermission(this)) {
@@ -379,8 +386,8 @@ class LockActivity : FragmentActivity() {
                 onPhotoCaptured = { photoFile ->
                     lifecycleScope.launch {
                         repository.logSecurityEvent(
-                            packageName = targetPackage ?: "unknown",
-                            appName = "Protected App",
+                            packageName = pkg,
+                            appName = resolvedAppName,
                             failedAttempts = failedCount,
                             photoPath = photoFile.absolutePath,
                             eventType = "INTRUDER_DETECTED"
@@ -390,8 +397,8 @@ class LockActivity : FragmentActivity() {
                 onError = {
                     lifecycleScope.launch {
                         repository.logSecurityEvent(
-                            packageName = targetPackage ?: "unknown",
-                            appName = "Protected App",
+                            packageName = pkg,
+                            appName = resolvedAppName,
                             failedAttempts = failedCount,
                             photoPath = null,
                             eventType = "FAILED_ATTEMPT"
@@ -402,8 +409,8 @@ class LockActivity : FragmentActivity() {
         } else {
             lifecycleScope.launch {
                 repository.logSecurityEvent(
-                    packageName = targetPackage ?: "unknown",
-                    appName = "Protected App",
+                    packageName = pkg,
+                    appName = resolvedAppName,
                     failedAttempts = failedCount,
                     photoPath = null,
                     eventType = "FAILED_ATTEMPT"
@@ -451,10 +458,14 @@ class LockActivity : FragmentActivity() {
 
     @Composable
     private fun LockScreenContent(
+        targetPkg: String?,
         securityManager: SecurityManager,
         preferences: AppLockPreferences,
+        perAppBiometricEnabled: Boolean,
+        externalFeedback: String?,
+        onClearExternalFeedback: () -> Unit,
         onSuccessUnlock: () -> Unit,
-        onTriggerBiometric: () -> Unit,
+        onTriggerBiometric: (usePattern: Boolean) -> Unit,
         onFailedAttempt: (Int) -> Unit,
         onBackPressed: () -> Unit
     ) {
@@ -465,11 +476,34 @@ class LockActivity : FragmentActivity() {
             onBackPressed()
         }
 
-        var pinInput by remember { mutableStateOf("") }
-        var isError by remember { mutableStateOf(false) }
-        var errorMessage by remember { mutableStateOf<String?>(null) }
+        val authMethod = remember { preferences.getAuthMethod() }
+        val hasPattern = remember { preferences.hasPattern() }
+        val hasPin = remember { preferences.hasPin() }
+        val defaultUsePattern = (authMethod == AuthMethod.PATTERN || authMethod == AuthMethod.BIOMETRIC_PATTERN) && hasPattern
+
+        var usePatternMode by remember(targetPkg) { mutableStateOf(defaultUsePattern) }
+        var pinInput by remember(targetPkg) { mutableStateOf("") }
+        var isError by remember(targetPkg) { mutableStateOf(false) }
+        var errorMessage by remember(targetPkg) { mutableStateOf<String?>(null) }
         var lockoutStatus by remember { mutableStateOf(securityManager.getLockoutStatus()) }
         var countdownSeconds by remember { mutableIntStateOf(lockoutStatus.remainingSeconds) }
+
+        // Resolve real locked application icon & name asynchronously
+        var lockedAppName by remember(targetPkg) { mutableStateOf("Protected App") }
+        var lockedAppIcon by remember(targetPkg) { mutableStateOf<Drawable?>(null) }
+
+        LaunchedEffect(targetPkg) {
+            if (!targetPkg.isNullOrEmpty()) {
+                withContext(Dispatchers.IO) {
+                    lockedAppName = repository.getAppDisplayName(targetPkg)
+                    lockedAppIcon = try {
+                        context.packageManager.getApplicationIcon(targetPkg)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }
 
         // Determine personal photo model from user custom saved file or bundled asset
         val customPhotoPath = preferences.getCustomPhotoPath()
@@ -499,6 +533,7 @@ class LockActivity : FragmentActivity() {
 
         fun executePinVerify(pinToVerify: String) {
             if (lockoutStatus.isLockedOut) return
+            onClearExternalFeedback()
             val isMatch = securityManager.verifyPin(pinToVerify)
             if (isMatch) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -518,8 +553,35 @@ class LockActivity : FragmentActivity() {
             }
         }
 
+        fun executePatternVerify(pattern: List<Int>) {
+            if (lockoutStatus.isLockedOut) return
+            onClearExternalFeedback()
+            if (pattern.size < 4) {
+                isError = true
+                errorMessage = "Connect at least 4 dots"
+                return
+            }
+            val isMatch = securityManager.verifyPattern(pattern)
+            if (isMatch) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onSuccessUnlock()
+            } else {
+                isError = true
+                val newStatus = securityManager.getLockoutStatus()
+                lockoutStatus = newStatus
+                onFailedAttempt(newStatus.failedAttempts)
+                if (newStatus.isLockedOut) {
+                    countdownSeconds = newStatus.remainingSeconds
+                    errorMessage = "Too many attempts. Cooldown: $countdownSeconds s"
+                } else {
+                    errorMessage = "Incorrect Pattern"
+                }
+            }
+        }
+
         fun handlePinDigit(digit: String) {
             if (lockoutStatus.isLockedOut) return
+            onClearExternalFeedback()
             if (pinInput.length < 4) {
                 isError = false
                 errorMessage = null
@@ -542,14 +604,17 @@ class LockActivity : FragmentActivity() {
             }
         }
 
-        val hasBiometrics = preferences.isBiometricEnabled()
+        val biometricHardwareReady = remember(context) { BiometricHelper.isBiometricAvailable(context) }
+        val hasBiometrics = preferences.isBiometricEnabled() && perAppBiometricEnabled && biometricHardwareReady
 
-        LaunchedEffect(Unit) {
-            delay(300L)
-            if (preferences.isBiometricEnabled() &&
-                BiometricHelper.checkAvailability(this@LockActivity) == BiometricHelper.BiometricAvailability.AVAILABLE
-            ) {
-                onTriggerBiometric()
+        // Trigger BiometricPrompt at most ONCE per lock launch when hardware & settings allow
+        LaunchedEffect(targetPkg, hasBiometrics) {
+            if (hasBiometrics && targetPkg != null && biometricPromptedForPkg != targetPkg && !lockoutStatus.isLockedOut) {
+                biometricPromptedForPkg = targetPkg
+                delay(280L)
+                if (!isFinishing && !isDestroyed && !isUnlockedSuccessfully) {
+                    onTriggerBiometric(usePatternMode)
+                }
             }
         }
 
@@ -753,61 +818,90 @@ class LockActivity : FragmentActivity() {
                 Spacer(modifier = Modifier.height(8.dp))
 
                 // ==========================================
-                // 3. IDENTITY: CHINNAM NAVEEN & APP IS LOCKED
+                // 3. LOCKED APPLICATION IDENTITY & STATUS
                 // ==========================================
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "CHINNAM NAVEEN",
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 22.sp,
-                            letterSpacing = 1.2.sp
-                        ),
-                        color = Color.White,
-                        textAlign = TextAlign.Center
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = "App is Locked",
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp,
-                            letterSpacing = 0.5.sp
-                        ),
-                        color = Color(0xFF38BDF8),
-                        textAlign = TextAlign.Center
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { onTriggerBiometric() }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                    // Actual Protected App Icon + Name Pill
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF0F1E36).copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.35f)),
+                        modifier = Modifier.testTag("locked_app_identity_card")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Fingerprint,
-                            contentDescription = "Fingerprint Sensor",
-                            tint = Color(0xFF38BDF8),
-                            modifier = Modifier.size(19.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            AppIcon(
+                                drawable = lockedAppIcon,
+                                contentDescription = lockedAppName,
+                                modifier = Modifier.size(30.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = lockedAppName,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 17.sp
+                                    ),
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "App is Locked",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color(0xFF38BDF8)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    if (hasBiometrics) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onTriggerBiometric(usePatternMode) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("biometric_hint_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = "Biometric Sensor",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (usePatternMode) "Touch fingerprint or draw pattern" else "Touch fingerprint or enter PIN",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color(0xFF94A3B8),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
                         Text(
-                            text = "Touch fingerprint or enter PIN",
+                            text = if (usePatternMode) "Draw your pattern to unlock" else "Enter your PIN to unlock",
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold
                             ),
                             color = Color(0xFF94A3B8),
-                            textAlign = TextAlign.Center
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 4.dp)
                         )
                     }
 
@@ -848,17 +942,20 @@ class LockActivity : FragmentActivity() {
 
                     Spacer(modifier = Modifier.height(4.dp))
 
-                    // 4 PIN indicator dots with animated pop and error shake
-                    AnimatedLockPinDots(
-                        pinLength = pinInput.length,
-                        maxLength = 4,
-                        isError = isError,
-                        modifier = Modifier.testTag("lock_pin_dots")
-                    )
+                    if (!usePatternMode) {
+                        // 4 PIN indicator dots with animated pop and error shake
+                        AnimatedLockPinDots(
+                            pinLength = pinInput.length,
+                            maxLength = 4,
+                            isError = isError,
+                            modifier = Modifier.testTag("lock_pin_dots")
+                        )
+                    }
 
-                    if (!lockoutStatus.isLockedOut && errorMessage != null) {
+                    val displayedError = if (!lockoutStatus.isLockedOut) (errorMessage ?: externalFeedback) else null
+                    if (displayedError != null) {
                         Text(
-                            text = errorMessage!!,
+                            text = displayedError,
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                             color = Color(0xFFF87171),
                             textAlign = TextAlign.Center,
@@ -867,126 +964,174 @@ class LockActivity : FragmentActivity() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 // ==========================================
-                // 4. FIXED-SIZE NUMERIC KEYPAD WITH INTEGRATED FINGERPRINT
+                // 4. PATTERN PAD OR NUMERIC KEYPAD
                 // ==========================================
-                LockScreenNumericKeypad(
-                    onDigitClick = ::handlePinDigit,
-                    onBackspaceClick = ::handlePinBackspace,
-                    onClearClick = {
-                        pinInput = ""
-                        isError = false
-                        errorMessage = null
-                    },
-                    onFingerprintClick = onTriggerBiometric,
-                    hasBiometrics = hasBiometrics,
-                    isEnabled = !lockoutStatus.isLockedOut
-                )
+                if (usePatternMode) {
+                    PatternPad(
+                        onPatternComplete = ::executePatternVerify,
+                        isError = isError,
+                        isEnabled = !lockoutStatus.isLockedOut,
+                        modifier = Modifier.fillMaxWidth(0.86f)
+                    )
 
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // ==========================================
-                // 5. LARGE BLUE UNLOCK BUTTON WITH SHIMMER ANIMATION
-                // ==========================================
-                val unlockShimmerTransition = rememberInfiniteTransition(label = "unlock_shimmer")
-                val unlockShimmerOffset by unlockShimmerTransition.animateFloat(
-                    initialValue = -1.2f,
-                    targetValue = 2.2f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 2800, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart
-                    ),
-                    label = "unlock_shimmer_val"
-                )
-
-                var isUnlockPressed by remember { mutableStateOf(false) }
-                val unlockButtonScale by animateFloatAsState(
-                    targetValue = if (isUnlockPressed) 0.96f else 1.0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    label = "unlock_btn_scale"
-                )
-
-                val unlockGradient = Brush.linearGradient(
-                    colors = if (!lockoutStatus.isLockedOut) {
-                        listOf(
-                            Color(0xFF0284C7),
-                            Color(0xFF38BDF8),
-                            Color(0xFF0284C7)
-                        )
-                    } else {
-                        listOf(Color(0xFF1E293B), Color(0xFF1E293B))
-                    },
-                    start = Offset(unlockShimmerOffset * 500f, 0f),
-                    end = Offset((unlockShimmerOffset + 1f) * 500f, 100f)
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .scale(unlockButtonScale)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (!lockoutStatus.isLockedOut) unlockGradient else Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF1E293B))))
-                        .border(
-                            BorderStroke(
-                                1.2.dp,
-                                if (!lockoutStatus.isLockedOut) Color(0xFF38BDF8).copy(alpha = 0.6f)
-                                else Color(0xFF334155).copy(alpha = 0.4f)
-                            ),
-                            RoundedCornerShape(16.dp)
-                        )
-                        .pointerInput(lockoutStatus.isLockedOut) {
-                            if (!lockoutStatus.isLockedOut) {
-                                detectTapGestures(
-                                    onPress = {
-                                        isUnlockPressed = true
-                                        tryAwaitRelease()
-                                        isUnlockPressed = false
-                                    },
-                                    onTap = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (pinInput.length == 4) {
-                                            executePinVerify(pinInput)
-                                        } else {
-                                            isError = true
-                                            errorMessage = "Enter 4-digit PIN"
-                                        }
-                                    }
-                                )
-                            }
+                    if (hasBiometrics) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Button(
+                            onClick = { onTriggerBiometric(true) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                            modifier = Modifier.testTag("use_fingerprint_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = "Biometric Unlock",
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(BiometricHelper.getBiometricButtonLabel(context))
                         }
-                        .testTag("lock_unlock_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                    }
+                } else {
+                    LockScreenNumericKeypad(
+                        onDigitClick = ::handlePinDigit,
+                        onBackspaceClick = ::handlePinBackspace,
+                        onClearClick = {
+                            pinInput = ""
+                            isError = false
+                            errorMessage = null
+                            onClearExternalFeedback()
+                        },
+                        onFingerprintClick = { onTriggerBiometric(false) },
+                        hasBiometrics = hasBiometrics,
+                        isEnabled = !lockoutStatus.isLockedOut
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // ==========================================
+                    // 5. LARGE BLUE UNLOCK BUTTON WITH SHIMMER ANIMATION
+                    // ==========================================
+                    val unlockShimmerTransition = rememberInfiniteTransition(label = "unlock_shimmer")
+                    val unlockShimmerOffset by unlockShimmerTransition.animateFloat(
+                        initialValue = -1.2f,
+                        targetValue = 2.2f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 2800, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart
+                        ),
+                        label = "unlock_shimmer_val"
+                    )
+
+                    var isUnlockPressed by remember { mutableStateOf(false) }
+                    val unlockButtonScale by animateFloatAsState(
+                        targetValue = if (isUnlockPressed) 0.96f else 1.0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessMedium
+                        ),
+                        label = "unlock_btn_scale"
+                    )
+
+                    val unlockGradient = Brush.linearGradient(
+                        colors = if (!lockoutStatus.isLockedOut) {
+                            listOf(
+                                Color(0xFF0284C7),
+                                Color(0xFF38BDF8),
+                                Color(0xFF0284C7)
+                            )
+                        } else {
+                            listOf(Color(0xFF1E293B), Color(0xFF1E293B))
+                        },
+                        start = Offset(unlockShimmerOffset * 500f, 0f),
+                        end = Offset((unlockShimmerOffset + 1f) * 500f, 100f)
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .scale(unlockButtonScale)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (!lockoutStatus.isLockedOut) unlockGradient else Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF1E293B))))
+                            .border(
+                                BorderStroke(
+                                    1.2.dp,
+                                    if (!lockoutStatus.isLockedOut) Color(0xFF38BDF8).copy(alpha = 0.6f)
+                                    else Color(0xFF334155).copy(alpha = 0.4f)
+                                ),
+                                RoundedCornerShape(16.dp)
+                            )
+                            .pointerInput(lockoutStatus.isLockedOut) {
+                                if (!lockoutStatus.isLockedOut) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            isUnlockPressed = true
+                                            tryAwaitRelease()
+                                            isUnlockPressed = false
+                                        },
+                                        onTap = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (pinInput.length == 4) {
+                                                executePinVerify(pinInput)
+                                            } else {
+                                                isError = true
+                                                errorMessage = "Enter 4-digit PIN"
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            .testTag("lock_unlock_button"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.LockOpen,
-                            contentDescription = null,
-                            tint = if (!lockoutStatus.isLockedOut) Color.White else Color(0xFF64748B),
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LockOpen,
+                                contentDescription = null,
+                                tint = if (!lockoutStatus.isLockedOut) Color.White else Color(0xFF64748B),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Unlock",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 17.sp,
+                                    letterSpacing = 0.5.sp
+                                ),
+                                color = if (!lockoutStatus.isLockedOut) Color.White else Color(0xFF64748B)
+                            )
+                        }
+                    }
+                }
+
+                // Allow switching between PIN and Pattern if both credentials are configured
+                if (hasPin && hasPattern) {
+                    TextButton(
+                        onClick = {
+                            usePatternMode = !usePatternMode
+                            pinInput = ""
+                            isError = false
+                            errorMessage = null
+                            onClearExternalFeedback()
+                        },
+                        modifier = Modifier.testTag("lock_switch_auth_mode_button")
+                    ) {
                         Text(
-                            text = "Unlock",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 17.sp,
-                                letterSpacing = 0.5.sp
-                            ),
-                            color = if (!lockoutStatus.isLockedOut) Color.White else Color(0xFF64748B)
+                            text = if (usePatternMode) "Use PIN Instead" else "Use Pattern Instead",
+                            color = Color(0xFF38BDF8),
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
             }
         }
     }

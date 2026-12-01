@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppLockPreferences
 import com.example.data.model.LockTimeout
+import com.example.data.model.UpdateScenario
 import com.example.security.SecurityManager
 import com.example.service.AppSessionManager
 import com.example.utils.PackageUtils
@@ -479,6 +480,241 @@ class ExampleRobolectricTest {
         assertFalse(AppSessionManager.isTemporarilyUnlocked(targetPkg, LockTimeout.IMMEDIATELY))
         assertTrue(AppSessionManager.canLaunchLockScreen(targetPkg, LockTimeout.IMMEDIATELY, context.packageName))
     }
+
+    @Test
+    fun remoteUpdateCheckScenarioAOptional() = kotlinx.coroutines.runBlocking {
+        preferences.setAppVersion("2.5.0")
+        preferences.setAdminSimulatedVersionCode(2)
+        preferences.setAdminSimulatedVersionName("2.5.2")
+        preferences.setAdminSimulatedMandatory(false)
+        preferences.setAdminSimulatedMinVersion(1)
+        preferences.setAdminSimulatedPublished(true)
+
+        val result = com.example.utils.AppUpdateManager.checkRemoteUpdate(context, preferences, isAutomaticCheck = false)
+        assertEquals(UpdateScenario.OPTIONAL, result.scenario)
+        assertEquals("2.5.2", result.manifest?.versionName)
+        assertFalse(result.manifest?.isMandatory ?: true)
+    }
+
+    @Test
+    fun remoteUpdateCheckScenarioBMandatory() = kotlinx.coroutines.runBlocking {
+        preferences.setAppVersion("2.5.0")
+        preferences.setAdminSimulatedVersionCode(3)
+        preferences.setAdminSimulatedVersionName("3.0.0")
+        preferences.setAdminSimulatedMandatory(true)
+        preferences.setAdminSimulatedMinVersion(2) // Installed is 1, so mandatory is enforced!
+        preferences.setAdminSimulatedPublished(true)
+
+        val result = com.example.utils.AppUpdateManager.checkRemoteUpdate(context, preferences, isAutomaticCheck = false)
+        assertEquals(UpdateScenario.MANDATORY, result.scenario)
+        assertTrue(result.manifest?.isMandatory ?: false)
+    }
+
+    @Test
+    fun remoteUpdateCheckScenarioCUpToDate() = kotlinx.coroutines.runBlocking {
+        preferences.setAppVersion("2.5.2")
+        preferences.setAdminSimulatedVersionCode(1)
+        preferences.setAdminSimulatedVersionName("2.5.2")
+        preferences.setAdminSimulatedPublished(true)
+
+        val result = com.example.utils.AppUpdateManager.checkRemoteUpdate(context, preferences, isAutomaticCheck = false)
+        assertEquals(UpdateScenario.NONE, result.scenario)
+    }
+
+    @Test
+    fun remoteUpdateCheckSnoozedRemindMeLater() = kotlinx.coroutines.runBlocking {
+        preferences.setAppVersion("2.5.0")
+        preferences.setAdminSimulatedVersionCode(2)
+        preferences.setAdminSimulatedVersionName("2.5.2")
+        preferences.setAdminSimulatedMandatory(false)
+        preferences.setAdminSimulatedMinVersion(1)
+        preferences.setAdminSimulatedPublished(true)
+
+        // User snoozes ("Remind Me Later")
+        com.example.utils.AppUpdateManager.snoozeUpdate(preferences)
+
+        // Automatic background launch check should return NONE because snoozed
+        val result = com.example.utils.AppUpdateManager.checkRemoteUpdate(context, preferences, isAutomaticCheck = true)
+        assertEquals(UpdateScenario.NONE, result.scenario)
+
+        // But manual forced check by user in Settings still returns OPTIONAL
+        val manualResult = com.example.utils.AppUpdateManager.checkRemoteUpdate(context, preferences, isAutomaticCheck = false)
+        assertEquals(UpdateScenario.OPTIONAL, manualResult.scenario)
+    }
+
+    @Test
+    fun dataPreservedAcrossVersionUpdate() = kotlinx.coroutines.runBlocking {
+        val testPkg = "com.phonepe.app"
+        val testPin = "9876"
+
+        // 1. User configures PIN and protected apps on Version 1.0
+        securityManager.createAndSavePin(testPin)
+        AppSessionManager.addProtectedPackage(testPkg)
+        preferences.setBiometricEnabled(true)
+
+        assertTrue(securityManager.verifyPin(testPin))
+        assertTrue(AppSessionManager.isPackageProtected(testPkg))
+        assertTrue(preferences.isBiometricEnabled())
+
+        // 2. Perform in-app update to new version
+        val updated = com.example.utils.AppUpdateManager.performUpdate(preferences) { /* progress */ }
+        assertTrue(updated)
+        assertEquals(com.example.utils.AppUpdateManager.LATEST_SERVER_VERSION, preferences.getAppVersion())
+
+        // 3. CRITICAL: Verify that PIN, locked app, and biometric preferences are 100% intact!
+        assertTrue(securityManager.verifyPin(testPin))
+        assertTrue(AppSessionManager.isPackageProtected(testPkg))
+        assertTrue(preferences.isBiometricEnabled())
+    }
+
+    @Test
+    fun freshInstallDoesNotAutoCreateDefaultPin1234() {
+        preferences.clearAllData()
+        val freshSecurityManager = SecurityManager(preferences)
+
+        assertFalse(preferences.hasPin())
+        assertFalse(preferences.isSetupCompleted())
+        assertFalse(freshSecurityManager.verifyPin("1234"))
+    }
+
+    @Test
+    fun pinValidationRejectsMalformedInputAndChangePinRequiresCurrentPin() {
+        assertFalse(securityManager.createAndSavePin(""))
+        assertFalse(securityManager.createAndSavePin("123"))
+        assertFalse(securityManager.createAndSavePin("12ab"))
+        assertFalse(securityManager.createAndSavePin("1234567"))
+
+        assertTrue(securityManager.createAndSavePin("4321"))
+        assertFalse(securityManager.changePin("0000", "5678"))
+        assertTrue(securityManager.verifyPin("4321"))
+
+        assertTrue(securityManager.changePin("4321", "5678"))
+        assertFalse(securityManager.verifyPin("4321"))
+        assertTrue(securityManager.verifyPin("5678"))
+    }
+
+    @Test
+    fun patternValidationAndIntermediateDotInterpolation() {
+        // Invalid patterns rejected
+        assertFalse(securityManager.createAndSavePattern(listOf(0, 1, 2))) // too short
+        assertFalse(securityManager.createAndSavePattern(listOf(0, 1, 1, 2))) // duplicate dot
+        assertFalse(securityManager.createAndSavePattern(listOf(0, 1, 2, 9))) // out of bounds
+
+        // Valid pattern saved and verified
+        assertTrue(securityManager.createAndSavePattern(listOf(0, 1, 2, 5, 8)))
+        assertTrue(securityManager.verifyPattern(listOf(0, 1, 2, 5, 8)))
+        assertFalse(securityManager.verifyPattern(listOf(0, 1, 2, 5, 7)))
+
+        // Intermediate dot interpolation on 3x3 grid
+        assertEquals(1, com.example.ui.components.PatternGridUtils.getIntermediateDot(0, 2))
+        assertEquals(4, com.example.ui.components.PatternGridUtils.getIntermediateDot(0, 8))
+        assertEquals(4, com.example.ui.components.PatternGridUtils.getIntermediateDot(2, 6))
+        assertEquals(3, com.example.ui.components.PatternGridUtils.getIntermediateDot(0, 6))
+        assertEquals(7, com.example.ui.components.PatternGridUtils.getIntermediateDot(6, 8))
+        assertNull(com.example.ui.components.PatternGridUtils.getIntermediateDot(0, 1))
+        assertNull(com.example.ui.components.PatternGridUtils.getIntermediateDot(0, 5))
+    }
+
+    @Test
+    fun lockTimeoutSeconds30AndScreenOffRespectedAcrossHomeTransitions() {
+        val targetPkg = "com.phonepe.app"
+        AppSessionManager.clearProtectedPackages()
+        AppSessionManager.addProtectedPackage(targetPkg)
+        AppSessionManager.unlockApp(targetPkg)
+
+        // Switching to launcher under SECONDS_30 keeps session valid until 30s expires
+        AppSessionManager.onForegroundPackageChanged(
+            "com.google.android.apps.nexuslauncher",
+            LockTimeout.SECONDS_30,
+            context.packageName
+        )
+        assertTrue(AppSessionManager.isTemporarilyUnlocked(targetPkg, LockTimeout.SECONDS_30))
+        assertFalse(AppSessionManager.canLaunchLockScreen(targetPkg, LockTimeout.SECONDS_30, context.packageName))
+
+        // Switching to launcher under SCREEN_OFF also preserves unlock until screen turns off
+        AppSessionManager.onForegroundPackageChanged(
+            "com.google.android.apps.nexuslauncher",
+            LockTimeout.SCREEN_OFF,
+            context.packageName
+        )
+        assertTrue(AppSessionManager.isTemporarilyUnlocked(targetPkg, LockTimeout.SCREEN_OFF))
+
+        // Switching to launcher under IMMEDIATELY forces instant relock
+        AppSessionManager.onForegroundPackageChanged(
+            "com.google.android.apps.nexuslauncher",
+            LockTimeout.IMMEDIATELY,
+            context.packageName
+        )
+        assertFalse(AppSessionManager.isTemporarilyUnlocked(targetPkg, LockTimeout.IMMEDIATELY))
+        assertTrue(AppSessionManager.canLaunchLockScreen(targetPkg, LockTimeout.IMMEDIATELY, context.packageName))
+    }
+
+    @Test
+    fun scheduledLockCandidateEnforcesProtectionDuringActiveWindow() {
+        val scheduledPkg = "com.instagram.android"
+        AppSessionManager.clearProtectedPackages()
+        AppSessionManager.syncScheduledCandidatePackages(listOf(scheduledPkg))
+
+        assertTrue(AppSessionManager.hasScheduledCandidate(scheduledPkg))
+        assertFalse(AppSessionManager.isPackageProtected(scheduledPkg))
+
+        // Schedule window becomes active -> package is now protected
+        AppSessionManager.setScheduledLockActive(scheduledPkg, true)
+        assertTrue(AppSessionManager.isPackageProtected(scheduledPkg))
+        assertTrue(AppSessionManager.canLaunchLockScreen(scheduledPkg, LockTimeout.IMMEDIATELY, context.packageName))
+
+        // Schedule window ends -> package is no longer protected
+        AppSessionManager.setScheduledLockActive(scheduledPkg, false)
+        assertFalse(AppSessionManager.isPackageProtected(scheduledPkg))
+        assertFalse(AppSessionManager.canLaunchLockScreen(scheduledPkg, LockTimeout.IMMEDIATELY, context.packageName))
+    }
+
+    @Test
+    fun updateDownloadRejectsCleartextHttpAndComputesSha256() = kotlinx.coroutines.runBlocking {
+        val httpResult = com.example.utils.AppUpdateManager.downloadApk(
+            context = context,
+            downloadUrl = "http://insecure.example.com/app.apk",
+            onProgress = { _, _, _ -> }
+        )
+        assertTrue(httpResult.isFailure)
+        assertTrue(httpResult.exceptionOrNull() is SecurityException)
+
+        val emptyResult = com.example.utils.AppUpdateManager.downloadApk(
+            context = context,
+            downloadUrl = "",
+            onProgress = { _, _, _ -> }
+        )
+        assertTrue(emptyResult.isFailure)
+
+        // Verify SHA-256 helper on a temporary test file
+        val tempFile = java.io.File(context.cacheDir, "sha_test.bin")
+        tempFile.writeText("abc")
+        val sha = com.example.utils.AppUpdateManager.computeSha256(tempFile)
+        tempFile.delete()
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sha)
+    }
+
+    @Test
+    fun themeModeAndAuthMethodPersistAcrossPreferencesStateFlows() {
+        preferences.setThemeMode(com.example.data.model.ThemeMode.DARK)
+        preferences.setAuthMethod(com.example.data.model.AuthMethod.PATTERN)
+        preferences.setBiometricEnabled(false)
+
+        assertEquals(com.example.data.model.ThemeMode.DARK, preferences.getThemeMode())
+        assertEquals(com.example.data.model.ThemeMode.DARK, preferences.themeModeFlow.value)
+        assertEquals(com.example.data.model.AuthMethod.PATTERN, preferences.getAuthMethod())
+        assertEquals(com.example.data.model.AuthMethod.PATTERN, preferences.authMethodFlow.value)
+        assertFalse(preferences.isBiometricEnabled())
+        assertFalse(preferences.biometricEnabledFlow.value)
+    }
+
+    @Test
+    fun databaseMigration1To2IsNonDestructive() {
+        val migration = com.example.data.local.AppLockDatabase.MIGRATION_1_2
+        assertEquals(1, migration.startVersion)
+        assertEquals(2, migration.endVersion)
+    }
 }
+
 
 

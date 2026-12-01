@@ -119,12 +119,13 @@ class AppRepository(private val context: Context) {
             // Ignore
         }
 
-        // 3. Include any configured locked apps that were saved
+        // 3. Reconcile saved locked apps: keep installed ones, prune uninstalled ghost entries
+        val activeLockedPackages = lockedEntities.keys.toMutableSet()
         for ((pkg, entity) in lockedEntities) {
             if (!seenPackages.contains(pkg) && pkg != context.packageName) {
-                seenPackages.add(pkg)
                 try {
                     val appInfo = packageManager.getApplicationInfo(pkg, 0)
+                    seenPackages.add(pkg)
                     val appName = packageManager.getApplicationLabel(appInfo).toString()
                     val icon = packageManager.getApplicationIcon(appInfo)
                     appItems.add(
@@ -135,10 +136,21 @@ class AppRepository(private val context: Context) {
                             isSystemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
                             isCriticalSystemApp = false,
                             icon = icon,
-                            category = PackageUtils.categorizeApp(pkg, appInfo)
+                            category = PackageUtils.categorizeApp(pkg, appInfo),
+                            customTimeout = entity.customTimeout,
+                            isBiometricEnabled = entity.biometricEnabled,
+                            isGuestAllowed = entity.isGuestAllowed,
+                            isNotificationHidden = entity.isNotificationHidden
                         )
                     )
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    // Package was uninstalled — clean up stale database record so counts stay accurate
+                    dao.deleteLockedApp(pkg)
+                    activeLockedPackages.remove(pkg)
+                    com.example.service.AppSessionManager.removeProtectedPackage(pkg)
                 } catch (_: Exception) {
+                    // Transient error reading package metadata — keep entry safely
+                    seenPackages.add(pkg)
                     appItems.add(
                         AppItem(
                             packageName = pkg,
@@ -147,15 +159,30 @@ class AppRepository(private val context: Context) {
                             isSystemApp = false,
                             isCriticalSystemApp = false,
                             icon = null,
-                            category = "Apps"
+                            category = "Apps",
+                            customTimeout = entity.customTimeout,
+                            isBiometricEnabled = entity.biometricEnabled,
+                            isGuestAllowed = entity.isGuestAllowed,
+                            isNotificationHidden = entity.isNotificationHidden
                         )
                     )
                 }
             }
         }
 
+        com.example.service.AppSessionManager.syncProtectedPackages(activeLockedPackages)
+
         // Sort alphabetically for clean, consistent browsing
         appItems.sortedBy { it.appName.lowercase() }
+    }
+
+    fun getAppDisplayName(packageName: String): String {
+        return try {
+            val info = context.packageManager.getApplicationInfo(packageName, 0)
+            context.packageManager.getApplicationLabel(info).toString()
+        } catch (_: Exception) {
+            packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }.ifBlank { "Protected App" }
+        }
     }
 
     suspend fun setAppLocked(appItem: AppItem, locked: Boolean): Boolean = withContext(Dispatchers.IO) {

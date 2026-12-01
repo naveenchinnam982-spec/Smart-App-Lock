@@ -18,8 +18,9 @@ class PermissionActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val preferences = com.example.data.local.AppLockPreferences.getInstance(this)
         setContent {
-            MyApplicationTheme {
+            MyApplicationTheme(themeMode = preferences.getThemeMode()) {
                 PermissionScreen(
                     onContinueToDashboard = {
                         if (PermissionUtils.areCorePermissionsGranted(this)) {

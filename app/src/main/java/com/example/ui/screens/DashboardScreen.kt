@@ -107,10 +107,15 @@ import com.example.data.local.LockedAppEntity
 import com.example.data.local.SecurityEventEntity
 import com.example.data.model.SecurityProfile
 import com.example.data.repository.AppRepository
+import com.example.security.BiometricHelper
 import com.example.service.AppMonitorService
 import com.example.service.AppSessionManager
 import com.example.ui.components.AppIcon
 import com.example.utils.PermissionUtils
+import com.example.data.model.UpdateCheckResult
+import com.example.data.model.UpdateScenario
+import com.example.ui.components.UpdateNotificationDialog
+import com.example.utils.AppUpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -146,16 +151,25 @@ fun DashboardScreen(
     val isGuestModeActive by preferences.isGuestModeFlow.collectAsState()
     val isMaxSecurityActive by preferences.isMaxSecurityFlow.collectAsState()
     val customPhotoPath by preferences.customPhotoPathFlow.collectAsState()
+    val isBiometricEnabled by preferences.biometricEnabledFlow.collectAsState()
+    val authMethod by preferences.authMethodFlow.collectAsState()
 
     var lastEvent by remember { mutableStateOf<SecurityEventEntity?>(null) }
     var hasCorePermissions by remember {
         mutableStateOf(PermissionUtils.areCorePermissionsGranted(context))
+    }
+    var hasAccessibility by remember {
+        mutableStateOf(PermissionUtils.isAccessibilityServiceEnabled(context))
+    }
+    var isBiometricAvailable by remember {
+        mutableStateOf(BiometricHelper.isBiometricAvailable(context))
     }
 
     var showEmergencyLockConfirm by remember { mutableStateOf(false) }
     var showDisableProtectionConfirm by remember { mutableStateOf(false) }
     var showMaxSecurityConfirm by remember { mutableStateOf(false) }
     var emergencyLockSuccessBanner by remember { mutableStateOf(false) }
+    var pendingUpdateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
 
     val dateFormatter = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 
@@ -193,8 +207,10 @@ fun DashboardScreen(
     fun refreshState() {
         coroutineScope.launch {
             hasCorePermissions = PermissionUtils.areCorePermissionsGranted(context)
+            hasAccessibility = PermissionUtils.isAccessibilityServiceEnabled(context)
+            isBiometricAvailable = BiometricHelper.isBiometricAvailable(context)
             lastEvent = repository.getLastSecurityEvent()
-            if (PermissionUtils.hasUsageAccessPermission(context) && isServiceActive) {
+            if ((PermissionUtils.hasUsageAccessPermission(context) || hasAccessibility) && isServiceActive) {
                 AppMonitorService.start(context)
             }
         }
@@ -212,6 +228,16 @@ fun DashboardScreen(
 
     LaunchedEffect(Unit) {
         refreshState()
+        if (preferences.isAutoUpdateEnabled()) {
+            val updateRes = AppUpdateManager.checkRemoteUpdate(
+                context = context,
+                preferences = preferences,
+                isAutomaticCheck = true
+            )
+            if (updateRes.scenario == UpdateScenario.OPTIONAL || updateRes.scenario == UpdateScenario.MANDATORY) {
+                pendingUpdateResult = updateRes
+            }
+        }
     }
 
     // Security Status calculation
@@ -223,10 +249,11 @@ fun DashboardScreen(
         else -> Triple("Protected", Color(0xFF10B981), "🟢")
     }
 
+    val biometricActive = isBiometricEnabled && isBiometricAvailable
     val securityLevel = when {
         !hasCorePermissions || !isServiceActive -> "Low"
         isMaxSecurityActive -> "Maximum"
-        preferences.isBiometricEnabled() && lockedAppsCount >= 4 -> "High"
+        biometricActive && lockedAppsCount >= 4 -> "High"
         else -> "Standard"
     }
 
@@ -826,7 +853,12 @@ fun DashboardScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Monitored foreground apps",
+                                    text = when {
+                                        !hasCorePermissions -> "Engine: Permissions Needed"
+                                        !isServiceActive -> "Engine: Paused"
+                                        hasAccessibility -> "Engine: Accessibility (Instant)"
+                                        else -> "Engine: Usage Access"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -834,13 +866,17 @@ fun DashboardScreen(
 
                             Column(horizontalAlignment = Alignment.End) {
                                 Text(
-                                    text = "Biometric: ${if (preferences.isBiometricEnabled()) "Enabled" else "Disabled"}",
+                                    text = when {
+                                        !isBiometricAvailable -> "Biometric: Unavailable"
+                                        isBiometricEnabled -> "Biometric: Enabled"
+                                        else -> "Biometric: Disabled"
+                                    },
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (preferences.isBiometricEnabled()) MaterialTheme.colorScheme.primary
+                                    color = if (biometricActive) MaterialTheme.colorScheme.primary
                                     else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = "Auth: ${preferences.getAuthMethod().displayName}",
+                                    text = "Auth: ${authMethod.displayName}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1143,6 +1179,19 @@ fun DashboardScreen(
                 }
             },
             shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // In-App Automatic Update Notification Dialog (Scenario A or Scenario B)
+    if (pendingUpdateResult?.manifest != null && pendingUpdateResult?.scenario != UpdateScenario.NONE) {
+        UpdateNotificationDialog(
+            manifest = pendingUpdateResult!!.manifest!!,
+            scenario = pendingUpdateResult!!.scenario,
+            preferences = preferences,
+            onDismiss = { pendingUpdateResult = null },
+            onUpdateComplete = {
+                pendingUpdateResult = null
+            }
         )
     }
 }

@@ -2,6 +2,10 @@ package com.example.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import com.example.data.model.AuthMethod
 import com.example.data.model.LockTimeout
 import com.example.data.model.SecurityProfile
@@ -9,6 +13,11 @@ import com.example.data.model.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class AppLockPreferences(context: Context) {
 
@@ -39,6 +48,9 @@ class AppLockPreferences(context: Context) {
     private val _isAutoUpdateEnabledFlow = MutableStateFlow(isAutoUpdateEnabled())
     val isAutoUpdateEnabledFlow: StateFlow<Boolean> = _isAutoUpdateEnabledFlow.asStateFlow()
 
+    private val _biometricEnabledFlow = MutableStateFlow(isBiometricEnabled())
+    val biometricEnabledFlow: StateFlow<Boolean> = _biometricEnabledFlow.asStateFlow()
+
     companion object {
         private const val PREFS_NAME = "secure_app_lock_prefs"
         private const val KEY_PIN_HASH = "key_pin_hash"
@@ -65,6 +77,17 @@ class AppLockPreferences(context: Context) {
         private const val KEY_AUTO_UPDATE_ENABLED = "key_auto_update_enabled"
         private const val KEY_LAST_UPDATE_CHECK = "key_last_update_check"
         private const val KEY_APP_VERSION = "key_app_version"
+        private const val KEY_UPDATE_SNOOZED_UNTIL = "key_update_snoozed_until"
+        private const val KEY_CUSTOM_UPDATE_URL = "key_custom_update_url"
+        private const val KEY_SIMULATED_VERSION_CODE = "key_simulated_version_code"
+        private const val KEY_SIMULATED_VERSION_NAME = "key_simulated_version_name"
+        private const val KEY_SIMULATED_MIN_VERSION = "key_simulated_min_version"
+        private const val KEY_SIMULATED_MANDATORY = "key_simulated_mandatory"
+        private const val KEY_SIMULATED_NOTES = "key_simulated_notes"
+        private const val KEY_SIMULATED_PUBLISHED = "key_simulated_published"
+
+        private const val KEYSTORE_ALIAS = "applock_credential_aes_key"
+        private const val ENC_PREFIX = "enc_v1:"
 
         @Volatile
         private var INSTANCE: AppLockPreferences? = null
@@ -84,6 +107,61 @@ class AppLockPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_IS_SETUP_COMPLETED, completed).apply()
     }
 
+    private fun getOrCreateKeystoreKey(): SecretKey? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return try {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            keyGenerator.generateKey()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun protectValue(plain: String): String {
+        val key = getOrCreateKeystoreKey() ?: return plain
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + encrypted.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+            ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            plain
+        }
+    }
+
+    private fun unprotectValue(stored: String?): String? {
+        if (stored == null) return null
+        if (!stored.startsWith(ENC_PREFIX)) return stored
+        val key = getOrCreateKeystoreKey() ?: return null
+        return try {
+            val combined = Base64.decode(stored.removePrefix(ENC_PREFIX), Base64.NO_WRAP)
+            if (combined.size <= 12) return null
+            val iv = combined.copyOfRange(0, 12)
+            val cipherText = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(cipherText), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     // --- PIN Management ---
     fun hasPin(): Boolean {
         return !getPinHash().isNullOrEmpty() && !getPinSalt().isNullOrEmpty()
@@ -91,13 +169,13 @@ class AppLockPreferences(context: Context) {
 
     fun savePin(hash: String, salt: String) {
         prefs.edit()
-            .putString(KEY_PIN_HASH, hash)
-            .putString(KEY_PIN_SALT, salt)
+            .putString(KEY_PIN_HASH, protectValue(hash))
+            .putString(KEY_PIN_SALT, protectValue(salt))
             .apply()
     }
 
-    fun getPinHash(): String? = prefs.getString(KEY_PIN_HASH, null)
-    fun getPinSalt(): String? = prefs.getString(KEY_PIN_SALT, null)
+    fun getPinHash(): String? = unprotectValue(prefs.getString(KEY_PIN_HASH, null))
+    fun getPinSalt(): String? = unprotectValue(prefs.getString(KEY_PIN_SALT, null))
 
     // --- Pattern Management ---
     fun hasPattern(): Boolean {
@@ -106,13 +184,13 @@ class AppLockPreferences(context: Context) {
 
     fun savePattern(hash: String, salt: String) {
         prefs.edit()
-            .putString(KEY_PATTERN_HASH, hash)
-            .putString(KEY_PATTERN_SALT, salt)
+            .putString(KEY_PATTERN_HASH, protectValue(hash))
+            .putString(KEY_PATTERN_SALT, protectValue(salt))
             .apply()
     }
 
-    fun getPatternHash(): String? = prefs.getString(KEY_PATTERN_HASH, null)
-    fun getPatternSalt(): String? = prefs.getString(KEY_PATTERN_SALT, null)
+    fun getPatternHash(): String? = unprotectValue(prefs.getString(KEY_PATTERN_HASH, null))
+    fun getPatternSalt(): String? = unprotectValue(prefs.getString(KEY_PATTERN_SALT, null))
 
     // --- Auth Method ---
     fun getAuthMethod(): AuthMethod {
@@ -132,6 +210,7 @@ class AppLockPreferences(context: Context) {
 
     fun setBiometricEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, enabled).apply()
+        _biometricEnabledFlow.value = enabled
     }
 
     // --- Lock Timeout ---
@@ -295,6 +374,76 @@ class AppLockPreferences(context: Context) {
         prefs.edit().putString(KEY_APP_VERSION, version).apply()
     }
 
+    fun getUpdateSnoozedUntil(): Long {
+        return prefs.getLong(KEY_UPDATE_SNOOZED_UNTIL, 0L)
+    }
+
+    fun setUpdateSnoozedUntil(timestamp: Long) {
+        prefs.edit().putLong(KEY_UPDATE_SNOOZED_UNTIL, timestamp).apply()
+    }
+
+    fun getCustomUpdateUrl(): String? {
+        return prefs.getString(KEY_CUSTOM_UPDATE_URL, null)
+    }
+
+    fun setCustomUpdateUrl(url: String?) {
+        prefs.edit().putString(KEY_CUSTOM_UPDATE_URL, url).apply()
+    }
+
+    fun getAdminSimulatedVersionCode(): Int? {
+        return if (prefs.contains(KEY_SIMULATED_VERSION_CODE)) prefs.getInt(KEY_SIMULATED_VERSION_CODE, 0) else null
+    }
+
+    fun setAdminSimulatedVersionCode(code: Int?) {
+        if (code == null) prefs.edit().remove(KEY_SIMULATED_VERSION_CODE).apply()
+        else prefs.edit().putInt(KEY_SIMULATED_VERSION_CODE, code).apply()
+    }
+
+    fun getAdminSimulatedVersionName(): String? {
+        return prefs.getString(KEY_SIMULATED_VERSION_NAME, null)
+    }
+
+    fun setAdminSimulatedVersionName(name: String?) {
+        if (name == null) prefs.edit().remove(KEY_SIMULATED_VERSION_NAME).apply()
+        else prefs.edit().putString(KEY_SIMULATED_VERSION_NAME, name).apply()
+    }
+
+    fun getAdminSimulatedMinVersion(): Int? {
+        return if (prefs.contains(KEY_SIMULATED_MIN_VERSION)) prefs.getInt(KEY_SIMULATED_MIN_VERSION, 0) else null
+    }
+
+    fun setAdminSimulatedMinVersion(minVersion: Int?) {
+        if (minVersion == null) prefs.edit().remove(KEY_SIMULATED_MIN_VERSION).apply()
+        else prefs.edit().putInt(KEY_SIMULATED_MIN_VERSION, minVersion).apply()
+    }
+
+    fun getAdminSimulatedMandatory(): Boolean? {
+        return if (prefs.contains(KEY_SIMULATED_MANDATORY)) prefs.getBoolean(KEY_SIMULATED_MANDATORY, false) else null
+    }
+
+    fun setAdminSimulatedMandatory(mandatory: Boolean?) {
+        if (mandatory == null) prefs.edit().remove(KEY_SIMULATED_MANDATORY).apply()
+        else prefs.edit().putBoolean(KEY_SIMULATED_MANDATORY, mandatory).apply()
+    }
+
+    fun getAdminSimulatedReleaseNotes(): List<String>? {
+        val raw = prefs.getString(KEY_SIMULATED_NOTES, null) ?: return null
+        return raw.split("||").filter { it.isNotBlank() }
+    }
+
+    fun setAdminSimulatedReleaseNotes(notes: List<String>?) {
+        if (notes == null) prefs.edit().remove(KEY_SIMULATED_NOTES).apply()
+        else prefs.edit().putString(KEY_SIMULATED_NOTES, notes.joinToString("||")).apply()
+    }
+
+    fun isAdminSimulatedPublished(): Boolean {
+        return prefs.getBoolean(KEY_SIMULATED_PUBLISHED, true)
+    }
+
+    fun setAdminSimulatedPublished(published: Boolean) {
+        prefs.edit().putBoolean(KEY_SIMULATED_PUBLISHED, published).apply()
+    }
+
     fun clearAllData() {
         prefs.edit().clear().apply()
         _themeModeFlow.value = ThemeMode.SYSTEM
@@ -303,6 +452,8 @@ class AppLockPreferences(context: Context) {
         _isGuestModeFlow.value = false
         _isMaxSecurityFlow.value = false
         _activeProfileFlow.value = SecurityProfile.PERSONAL
+        _customPhotoPathFlow.value = null
         _isAutoUpdateEnabledFlow.value = true
+        _biometricEnabledFlow.value = true
     }
 }
