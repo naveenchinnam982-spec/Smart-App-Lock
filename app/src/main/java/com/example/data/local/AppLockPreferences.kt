@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.example.data.model.AuthMethod
+import com.example.data.model.LockScreenConfig
 import com.example.data.model.LockTimeout
 import com.example.data.model.SecurityProfile
 import com.example.data.model.ThemeMode
@@ -51,12 +52,27 @@ class AppLockPreferences(context: Context) {
     private val _biometricEnabledFlow = MutableStateFlow(isBiometricEnabled())
     val biometricEnabledFlow: StateFlow<Boolean> = _biometricEnabledFlow.asStateFlow()
 
+    private val _lockTimeoutFlow = MutableStateFlow(getLockTimeout())
+    val lockTimeoutFlow: StateFlow<LockTimeout> = _lockTimeoutFlow.asStateFlow()
+
+    private val _fakeCrashEnabledFlow = MutableStateFlow(isFakeCrashScreenEnabled())
+    val fakeCrashEnabledFlow: StateFlow<Boolean> = _fakeCrashEnabledFlow.asStateFlow()
+
+    private val _secureSettingsGuardFlow = MutableStateFlow(isSecureSettingsGuardEnabled())
+    val secureSettingsGuardFlow: StateFlow<Boolean> = _secureSettingsGuardFlow.asStateFlow()
+
+    private val _lockScreenConfigFlow = MutableStateFlow(getLockScreenConfig())
+    val lockScreenConfigFlow: StateFlow<LockScreenConfig> = _lockScreenConfigFlow.asStateFlow()
+
     companion object {
         private const val PREFS_NAME = "secure_app_lock_prefs"
         private const val KEY_PIN_HASH = "key_pin_hash"
         private const val KEY_PIN_SALT = "key_pin_salt"
+        private const val KEY_PIN_LENGTH = "key_pin_length"
         private const val KEY_PATTERN_HASH = "key_pattern_hash"
         private const val KEY_PATTERN_SALT = "key_pattern_salt"
+        private const val KEY_RECOVERY_HASH = "key_recovery_hash"
+        private const val KEY_RECOVERY_SALT = "key_recovery_salt"
         private const val KEY_AUTH_METHOD = "key_auth_method"
         private const val KEY_IS_SETUP_COMPLETED = "key_is_setup_completed"
         private const val KEY_BIOMETRIC_ENABLED = "key_biometric_enabled"
@@ -65,12 +81,16 @@ class AppLockPreferences(context: Context) {
         private const val KEY_SERVICE_ENABLED = "key_service_enabled"
         private const val KEY_FAILED_ATTEMPTS = "key_failed_attempts"
         private const val KEY_LOCKOUT_UNTIL = "key_lockout_until"
+        private const val KEY_LOCKOUT_STAGE = "key_lockout_stage"
         private const val KEY_CUSTOM_PHOTO_PATH = "key_custom_photo_path"
 
         // Advanced features
         private const val KEY_GUEST_MODE = "key_guest_mode"
         private const val KEY_INTRUDER_DETECTION = "key_intruder_detection"
         private const val KEY_MAX_FAILED_BEFORE_CAPTURE = "key_max_failed_before_capture"
+        private const val KEY_FAKE_CRASH_SCREEN = "key_fake_crash_screen"
+        private const val KEY_SECURE_SETTINGS_GUARD = "key_secure_settings_guard"
+        private const val KEY_LOCK_SCREEN_CONFIG = "key_lock_screen_config"
         private const val KEY_ACTIVE_PROFILE = "key_active_profile"
         private const val KEY_MAX_SECURITY_MODE = "key_max_security_mode"
         private const val KEY_SECURITY_NOTIFICATIONS = "key_security_notifications"
@@ -167,12 +187,15 @@ class AppLockPreferences(context: Context) {
         return !getPinHash().isNullOrEmpty() && !getPinSalt().isNullOrEmpty()
     }
 
-    fun savePin(hash: String, salt: String) {
+    fun savePin(hash: String, salt: String, pinLength: Int = 4) {
         prefs.edit()
             .putString(KEY_PIN_HASH, protectValue(hash))
             .putString(KEY_PIN_SALT, protectValue(salt))
+            .putInt(KEY_PIN_LENGTH, pinLength.coerceIn(4, 6))
             .apply()
     }
+
+    fun getPinLength(): Int = prefs.getInt(KEY_PIN_LENGTH, 4).coerceIn(4, 6)
 
     fun getPinHash(): String? = unprotectValue(prefs.getString(KEY_PIN_HASH, null))
     fun getPinSalt(): String? = unprotectValue(prefs.getString(KEY_PIN_SALT, null))
@@ -191,6 +214,21 @@ class AppLockPreferences(context: Context) {
 
     fun getPatternHash(): String? = unprotectValue(prefs.getString(KEY_PATTERN_HASH, null))
     fun getPatternSalt(): String? = unprotectValue(prefs.getString(KEY_PATTERN_SALT, null))
+
+    // --- Emergency Recovery Key (Keystore-Protected Salted PBKDF2 Hash) ---
+    fun hasRecoveryKey(): Boolean {
+        return !getRecoveryKeyHash().isNullOrEmpty() && !getRecoveryKeySalt().isNullOrEmpty()
+    }
+
+    fun saveRecoveryKey(hash: String, salt: String) {
+        prefs.edit()
+            .putString(KEY_RECOVERY_HASH, protectValue(hash))
+            .putString(KEY_RECOVERY_SALT, protectValue(salt))
+            .apply()
+    }
+
+    fun getRecoveryKeyHash(): String? = unprotectValue(prefs.getString(KEY_RECOVERY_HASH, null))
+    fun getRecoveryKeySalt(): String? = unprotectValue(prefs.getString(KEY_RECOVERY_SALT, null))
 
     // --- Auth Method ---
     fun getAuthMethod(): AuthMethod {
@@ -222,6 +260,7 @@ class AppLockPreferences(context: Context) {
 
     fun setLockTimeout(timeout: LockTimeout) {
         prefs.edit().putString(KEY_LOCK_TIMEOUT, timeout.name).apply()
+        _lockTimeoutFlow.value = getLockTimeout()
     }
 
     // --- Theme Mode ---
@@ -245,7 +284,7 @@ class AppLockPreferences(context: Context) {
         _isServiceActiveFlow.value = enabled
     }
 
-    // --- Failed Attempts & Lockout ---
+    // --- Failed Attempts & Progressive Lockout ---
     fun getFailedAttempts(): Int {
         return prefs.getInt(KEY_FAILED_ATTEMPTS, 0)
     }
@@ -256,10 +295,25 @@ class AppLockPreferences(context: Context) {
         return current
     }
 
+    fun getLockoutStage(): Int {
+        return prefs.getInt(KEY_LOCKOUT_STAGE, 0)
+    }
+
+    fun incrementLockoutStage(): Int {
+        val next = getLockoutStage() + 1
+        prefs.edit().putInt(KEY_LOCKOUT_STAGE, next).apply()
+        return next
+    }
+
+    fun clearActiveLockoutOnly() {
+        prefs.edit().putLong(KEY_LOCKOUT_UNTIL, 0L).apply()
+    }
+
     fun resetFailedAttempts() {
         prefs.edit()
             .putInt(KEY_FAILED_ATTEMPTS, 0)
             .putLong(KEY_LOCKOUT_UNTIL, 0L)
+            .putInt(KEY_LOCKOUT_STAGE, 0)
             .apply()
     }
 
@@ -282,9 +336,9 @@ class AppLockPreferences(context: Context) {
         _isGuestModeFlow.value = enabled
     }
 
-    // --- Intruder Detection ---
+    // --- Intruder Detection (Explicit User Opt-In) ---
     fun isIntruderDetectionEnabled(): Boolean {
-        return prefs.getBoolean(KEY_INTRUDER_DETECTION, true)
+        return prefs.getBoolean(KEY_INTRUDER_DETECTION, false)
     }
 
     fun setIntruderDetectionEnabled(enabled: Boolean) {
@@ -297,6 +351,26 @@ class AppLockPreferences(context: Context) {
 
     fun setMaxFailedBeforeCapture(count: Int) {
         prefs.edit().putInt(KEY_MAX_FAILED_BEFORE_CAPTURE, count).apply()
+    }
+
+    // --- Fake Crash Decoy Screen (Optional Privacy Shield) ---
+    fun isFakeCrashScreenEnabled(): Boolean {
+        return prefs.getBoolean(KEY_FAKE_CRASH_SCREEN, false)
+    }
+
+    fun setFakeCrashScreenEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FAKE_CRASH_SCREEN, enabled).apply()
+        _fakeCrashEnabledFlow.value = enabled
+    }
+
+    // --- Secure Settings Guard ---
+    fun isSecureSettingsGuardEnabled(): Boolean {
+        return prefs.getBoolean(KEY_SECURE_SETTINGS_GUARD, true)
+    }
+
+    fun setSecureSettingsGuardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SECURE_SETTINGS_GUARD, enabled).apply()
+        _secureSettingsGuardFlow.value = enabled
     }
 
     // --- Security Profiles ---
@@ -324,6 +398,7 @@ class AppLockPreferences(context: Context) {
     fun setMaximumSecurityMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_MAX_SECURITY_MODE, enabled).apply()
         _isMaxSecurityFlow.value = enabled
+        _lockTimeoutFlow.value = getLockTimeout()
         if (enabled) {
             setGuestModeEnabled(false)
         }
@@ -444,6 +519,21 @@ class AppLockPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_SIMULATED_PUBLISHED, published).apply()
     }
 
+    fun getLockScreenConfig(): LockScreenConfig {
+        val raw = prefs.getString(KEY_LOCK_SCREEN_CONFIG, null)
+        return LockScreenConfig.fromJsonString(raw)
+    }
+
+    fun saveLockScreenConfig(config: LockScreenConfig) {
+        prefs.edit().putString(KEY_LOCK_SCREEN_CONFIG, config.toJsonString()).apply()
+        _lockScreenConfigFlow.value = config
+    }
+
+    fun resetLockScreenConfig() {
+        prefs.edit().remove(KEY_LOCK_SCREEN_CONFIG).apply()
+        _lockScreenConfigFlow.value = LockScreenConfig.DEFAULT
+    }
+
     fun clearAllData() {
         prefs.edit().clear().apply()
         _themeModeFlow.value = ThemeMode.SYSTEM
@@ -455,5 +545,9 @@ class AppLockPreferences(context: Context) {
         _customPhotoPathFlow.value = null
         _isAutoUpdateEnabledFlow.value = true
         _biometricEnabledFlow.value = true
+        _lockTimeoutFlow.value = LockTimeout.IMMEDIATELY
+        _fakeCrashEnabledFlow.value = false
+        _secureSettingsGuardFlow.value = true
+        _lockScreenConfigFlow.value = LockScreenConfig.DEFAULT
     }
 }

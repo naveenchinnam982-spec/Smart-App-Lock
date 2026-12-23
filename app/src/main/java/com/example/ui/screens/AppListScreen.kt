@@ -49,15 +49,19 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -118,29 +122,53 @@ fun AppListScreen(
     }
 
     var appList by remember { mutableStateOf<List<AppItem>>(emptyList()) }
+    val packageChangeVersion by AppSessionManager.packageChangeVersionFlow.collectAsState()
     val coroutineScope = rememberCoroutineScope()
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                areCorePermissionsGranted = PermissionUtils.areCorePermissionsGranted(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    fun loadApps() {
+    fun loadApps(showSpinner: Boolean = appList.isEmpty()) {
         coroutineScope.launch {
-            isLoading = true
+            if (showSpinner) isLoading = true
             val apps = repository.getInstalledApps()
             appList = apps
             isLoading = false
         }
     }
 
-    LaunchedEffect(Unit) {
-        loadApps()
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                areCorePermissionsGranted = PermissionUtils.areCorePermissionsGranted(context)
+                loadApps(showSpinner = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+
+        val localPackageReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                loadApps(showSpinner = false)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        try {
+            ContextCompat.registerReceiver(context, localPackageReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        } catch (_: Exception) {}
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            try {
+                context.unregisterReceiver(localPackageReceiver)
+            } catch (_: Exception) {}
+        }
+    }
+
+    LaunchedEffect(packageChangeVersion) {
+        loadApps(showSpinner = appList.isEmpty())
     }
 
     // Real dynamic counts computed from the actual app list

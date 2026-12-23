@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Power
 import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -71,6 +73,7 @@ fun PermissionScreen(
     var hasOverlay by remember { mutableStateOf(PermissionUtils.hasOverlayPermission(context)) }
     var hasNotification by remember { mutableStateOf(PermissionUtils.hasNotificationPermission(context)) }
     var hasBatteryExemption by remember { mutableStateOf(PermissionUtils.isIgnoringBatteryOptimizations(context)) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
 
     // Re-check permissions automatically whenever the activity is resumed
     DisposableEffect(lifecycleOwner) {
@@ -146,15 +149,15 @@ fun PermissionScreen(
 
                 Spacer(modifier = Modifier.height(24.dp))
 
-                // Permission Item 1: Instant Detection (Accessibility Service - 0ms instant trigger)
+                // Permission Item 1: Instant Detection (Optional Accessibility Service with Transparent Disclosure)
                 PermissionCard(
-                    title = "Instant Detection Service",
-                    description = "Real-time event-driven package detection (0ms delay) with intelligent filtering to ignore notifications, quick replies, and incoming calls.",
+                    title = "Instant Detection Service (Optional)",
+                    description = "Optional event-driven package detection for lower battery usage. Reads ONLY foreground app package names (never screen text, passwords, or messages).",
                     isGranted = hasAccessibility,
-                    isRequired = !hasUsageAccess,
+                    isRequired = false,
                     icon = Icons.Default.Security,
                     onGrantClick = {
-                        PermissionUtils.openAccessibilitySettings(context)
+                        showAccessibilityDisclosure = true
                     },
                     modifier = Modifier.testTag("perm_accessibility")
                 )
@@ -270,6 +273,44 @@ fun PermissionScreen(
                 }
             }
         }
+    }
+
+    if (showAccessibilityDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityDisclosure = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = { Text("Accessibility Service Disclosure", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "App Lock optionally uses Android's AccessibilityService API solely to detect when a protected application enters the foreground so the lock screen appears immediately with minimal battery usage.\n\n• Window content retrieval is strictly disabled (canRetrieveWindowContent = false).\n• App Lock never reads passwords, messages, taps, or screen contents.\n• All data stays 100% on your device. You may also use Usage Access instead.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAccessibilityDisclosure = false
+                        PermissionUtils.openAccessibilitySettings(context)
+                    },
+                    modifier = Modifier.testTag("accessibility_disclosure_accept")
+                ) {
+                    Text("Accept & Open Settings")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccessibilityDisclosure = false }) {
+                    Text("Decline")
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
     }
 }
 

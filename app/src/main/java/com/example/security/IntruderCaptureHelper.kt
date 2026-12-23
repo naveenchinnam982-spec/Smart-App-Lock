@@ -30,12 +30,21 @@ object IntruderCaptureHelper {
             onError(SecurityException("Camera permission not granted"))
             return
         }
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            onError(IllegalStateException("Lifecycle is not active for camera capture"))
+            return
+        }
 
+        val appContext = context.applicationContext
         try {
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(appContext)
             cameraProviderFuture.addListener({
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    return@addListener
+                }
+                var cameraProvider: ProcessCameraProvider? = null
                 try {
-                    val cameraProvider = cameraProviderFuture.get()
+                    cameraProvider = cameraProviderFuture.get()
                     val imageCapture = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .build()
@@ -53,8 +62,7 @@ object IntruderCaptureHelper {
                         imageCapture
                     )
 
-                    // Output file inside private app storage: filesDir/intruders
-                    val intruderDir = File(context.filesDir, "intruders").apply {
+                    val intruderDir = File(appContext.filesDir, "intruders").apply {
                         if (!exists()) mkdirs()
                     }
                     val photoFile = File(intruderDir, "intruder_${System.currentTimeMillis()}.jpg")
@@ -62,23 +70,30 @@ object IntruderCaptureHelper {
 
                     imageCapture.takePicture(
                         outputOptions,
-                        ContextCompat.getMainExecutor(context),
+                        ContextCompat.getMainExecutor(appContext),
                         object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                                cameraProvider.unbindAll()
+                                try {
+                                    cameraProvider?.unbindAll()
+                                } catch (_: Exception) {}
                                 onPhotoCaptured(photoFile)
                             }
 
                             override fun onError(exc: ImageCaptureException) {
-                                cameraProvider.unbindAll()
+                                try {
+                                    cameraProvider?.unbindAll()
+                                } catch (_: Exception) {}
                                 onError(exc)
                             }
                         }
                     )
                 } catch (e: Exception) {
+                    try {
+                        cameraProvider?.unbindAll()
+                    } catch (_: Exception) {}
                     onError(e)
                 }
-            }, ContextCompat.getMainExecutor(context))
+            }, ContextCompat.getMainExecutor(appContext))
         } catch (e: Exception) {
             onError(e)
         }

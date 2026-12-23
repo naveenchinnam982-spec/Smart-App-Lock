@@ -17,6 +17,7 @@ object PermissionUtils {
     fun hasUsageAccessPermission(context: Context): Boolean {
         return try {
             val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+            @Suppress("DEPRECATION")
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 appOps.unsafeCheckOpNoThrow(
                     AppOpsManager.OPSTR_GET_USAGE_STATS,
@@ -24,22 +25,34 @@ object PermissionUtils {
                     context.packageName
                 )
             } else {
-                @Suppress("DEPRECATION")
                 appOps.checkOpNoThrow(
                     AppOpsManager.OPSTR_GET_USAGE_STATS,
                     Process.myUid(),
                     context.packageName
                 )
             }
-            if (mode == AppOpsManager.MODE_ALLOWED) {
-                return true
+            when (mode) {
+                AppOpsManager.MODE_ALLOWED -> true
+                AppOpsManager.MODE_DEFAULT -> {
+                    // On some OEMs MODE_DEFAULT delegates to PACKAGE_USAGE_STATS grant check
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.PACKAGE_USAGE_STATS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) return true
+                    val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                    val now = System.currentTimeMillis()
+                    val stats = usageStatsManager?.queryUsageStats(
+                        UsageStatsManager.INTERVAL_DAILY,
+                        now - 60_000L,
+                        now
+                    )
+                    !stats.isNullOrEmpty()
+                }
+                else -> false
             }
-            // Fallback verification: Check if queryUsageStats returns data for recent slice
-            val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-            val now = System.currentTimeMillis()
-            val stats = usageStatsManager?.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 1000 * 60, now)
-            !stats.isNullOrEmpty()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("PermissionUtils", "Error verifying Usage Access permission", e)
             false
         }
     }

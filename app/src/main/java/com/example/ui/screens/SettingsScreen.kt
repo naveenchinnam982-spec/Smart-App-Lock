@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
@@ -36,14 +37,23 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Gesture
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LockClock
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material.icons.filled.AdminPanelSettings
+import android.content.ClipData
+import android.content.ClipboardManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.example.service.AppAccessibilityService
 import com.example.service.AppMonitorService
 import com.example.ui.components.AdminUpdateConsoleDialog
 import com.example.ui.components.UpdateNotificationDialog
@@ -111,6 +121,7 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onNavigateToAppList: () -> Unit,
     onNavigateToCreatePattern: () -> Unit,
+    onNavigateToLockCustomization: () -> Unit,
     onResetCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -120,13 +131,17 @@ fun SettingsScreen(
     val coroutineScope = rememberCoroutineScope()
 
     val isBiometricEnabled by preferences.biometricEnabledFlow.collectAsState()
-    var currentTimeout by remember { mutableStateOf(preferences.getLockTimeout()) }
+    val currentTimeout by preferences.lockTimeoutFlow.collectAsState()
     val themeMode by preferences.themeModeFlow.collectAsState()
     val authMethod by preferences.authMethodFlow.collectAsState()
+    val isFakeCrashEnabled by preferences.fakeCrashEnabledFlow.collectAsState()
+    val isSecureSettingsGuardEnabled by preferences.secureSettingsGuardFlow.collectAsState()
+    val lockScreenConfig by preferences.lockScreenConfigFlow.collectAsState()
 
     var isIntruderDetectionActive by remember { mutableStateOf(preferences.isIntruderDetectionEnabled()) }
     var hasCameraPermission by remember { mutableStateOf(IntruderCaptureHelper.hasCameraPermission(context)) }
     var maxFailedThreshold by remember { mutableIntStateOf(preferences.getMaxFailedBeforeCapture()) }
+    var hasRecoveryKey by remember { mutableStateOf(securityManager.hasRecoveryKey()) }
 
     var showChangePinDialog by remember { mutableStateOf(false) }
     var showAuthMethodDialog by remember { mutableStateOf(false) }
@@ -136,6 +151,9 @@ fun SettingsScreen(
     var showResetDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showAdminConsole by remember { mutableStateOf(false) }
+    var showCameraConsentDialog by remember { mutableStateOf(false) }
+    var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
+    var pendingProtectedAction by remember { mutableStateOf<String?>(null) }
 
     var isAutoUpdateEnabled by remember { mutableStateOf(preferences.isAutoUpdateEnabled()) }
     var appVersion by remember { mutableStateOf(preferences.getAppVersion()) }
@@ -143,6 +161,14 @@ fun SettingsScreen(
 
     var biometricAvailability by remember { mutableStateOf(BiometricHelper.checkAvailability(context)) }
     val isBiometricHardwareAvailable = biometricAvailability == BiometricHelper.BiometricAvailability.AVAILABLE
+
+    var hasUsageAccess by remember { mutableStateOf(PermissionUtils.hasUsageAccessPermission(context)) }
+    var hasOverlay by remember { mutableStateOf(PermissionUtils.hasOverlayPermission(context)) }
+    var hasAccessibility by remember { mutableStateOf(PermissionUtils.isAccessibilityServiceEnabled(context)) }
+    var isBatteryUnrestricted by remember { mutableStateOf(PermissionUtils.isIgnoringBatteryOptimizations(context)) }
+    val isMonitorRunning by AppMonitorService.isRunningFlow.collectAsState()
+    val isAccessibilityRunning by AppAccessibilityService.isRunningFlow.collectAsState()
+    val isServiceEnabled by preferences.isServiceActiveFlow.collectAsState()
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -157,6 +183,10 @@ fun SettingsScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 biometricAvailability = BiometricHelper.checkAvailability(context)
                 hasCameraPermission = IntruderCaptureHelper.hasCameraPermission(context)
+                hasUsageAccess = PermissionUtils.hasUsageAccessPermission(context)
+                hasOverlay = PermissionUtils.hasOverlayPermission(context)
+                hasAccessibility = PermissionUtils.isAccessibilityServiceEnabled(context)
+                isBatteryUnrestricted = PermissionUtils.isIgnoringBatteryOptimizations(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -270,6 +300,46 @@ fun SettingsScreen(
                     tag = "biometric_toggle_item"
                 )
 
+                SettingsItem(
+                    title = "Emergency Recovery Key",
+                    subtitle = if (hasRecoveryKey) {
+                        "Configured — Tap to generate a new 12-character recovery key"
+                    } else {
+                        "Not set — Create a secure offline key to recover a forgotten PIN"
+                    },
+                    icon = Icons.Default.Key,
+                    onClick = {
+                        if (isSecureSettingsGuardEnabled && preferences.hasPin()) {
+                            pendingProtectedAction = "GENERATE_RECOVERY_KEY"
+                        } else {
+                            coroutineScope.launch {
+                                val key = withContext(Dispatchers.Default) {
+                                    securityManager.generateAndSaveRecoveryKey()
+                                }
+                                hasRecoveryKey = true
+                                generatedRecoveryKey = key
+                            }
+                        }
+                    },
+                    tag = "emergency_recovery_key_item"
+                )
+
+                SettingsToggleItem(
+                    title = "Secure Settings Guard",
+                    subtitle = "Require PIN verification before resetting App Lock or generating recovery keys",
+                    icon = Icons.Default.Security,
+                    checked = isSecureSettingsGuardEnabled,
+                    enabled = true,
+                    onCheckedChange = { checked ->
+                        if (!checked && preferences.hasPin()) {
+                            pendingProtectedAction = "DISABLE_SECURE_SETTINGS"
+                        } else {
+                            preferences.setSecureSettingsGuardEnabled(true)
+                        }
+                    },
+                    tag = "secure_settings_guard_toggle"
+                )
+
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // SECTION: Re-Lock Timing
@@ -294,27 +364,21 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // SECTION: Intruder Detection
-                SettingsSectionHeader("Intruder Detection")
+                SettingsSectionHeader("Intruder Detection & Brute-Force Protection")
 
                 SettingsToggleItem(
                     title = "Intruder Selfie Capture",
-                    subtitle = if (hasCameraPermission) {
-                        "Captures front-camera photo after repeated wrong attempts"
+                    subtitle = if (hasCameraPermission && isIntruderDetectionActive) {
+                        "Enabled with consent — captures local front-camera photo after $maxFailedThreshold wrong attempts"
                     } else {
-                        "Tap switch to grant Camera permission for intruder snapshots"
+                        "Optional (off by default) — requires explicit consent & Camera permission"
                     },
                     icon = Icons.Default.CameraAlt,
                     checked = isIntruderDetectionActive && hasCameraPermission,
                     enabled = true,
                     onCheckedChange = { checked ->
                         if (checked) {
-                            if (IntruderCaptureHelper.hasCameraPermission(context)) {
-                                hasCameraPermission = true
-                                isIntruderDetectionActive = true
-                                preferences.setIntruderDetectionEnabled(true)
-                            } else {
-                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                            }
+                            showCameraConsentDialog = true
                         } else {
                             isIntruderDetectionActive = false
                             preferences.setIntruderDetectionEnabled(false)
@@ -324,11 +388,68 @@ fun SettingsScreen(
                 )
 
                 SettingsItem(
-                    title = "Capture Threshold",
-                    subtitle = "Capture after $maxFailedThreshold failed attempts",
+                    title = "Capture Threshold & Progressive Lockout",
+                    subtitle = "Capture after $maxFailedThreshold attempts • Escalating lockout: 30s → 1m → 2m → 5m",
                     icon = Icons.Default.CameraAlt,
                     onClick = { showThresholdDialog = true },
                     tag = "threshold_item"
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // SECTION: Protection & Permissions Status
+                SettingsSectionHeader("Protection & Permissions")
+
+                SettingsItem(
+                    title = "Usage Access",
+                    subtitle = if (hasUsageAccess) "Granted — Tap to manage in Android Settings" else "Not granted — Tap to enable foreground monitoring",
+                    icon = Icons.Default.QueryStats,
+                    iconColor = if (hasUsageAccess) Color(0xFF10B981) else MaterialTheme.colorScheme.error,
+                    onClick = { PermissionUtils.openUsageAccessSettings(context) },
+                    tag = "settings_usage_access_item"
+                )
+
+                SettingsItem(
+                    title = "Display Over Other Apps",
+                    subtitle = if (hasOverlay) "Granted — Lock screen can appear over apps" else "Not granted — Tap to allow lock screen overlay",
+                    icon = Icons.Default.Layers,
+                    iconColor = if (hasOverlay) Color(0xFF10B981) else MaterialTheme.colorScheme.error,
+                    onClick = { PermissionUtils.openOverlaySettings(context) },
+                    tag = "settings_overlay_item"
+                )
+
+                SettingsItem(
+                    title = "Monitoring Service",
+                    subtitle = when {
+                        !isServiceEnabled -> "Paused — Enable App Lock on Dashboard to monitor apps"
+                        isAccessibilityRunning -> "Active (Instant Accessibility Engine)"
+                        isMonitorRunning -> "Active (Foreground Usage Access Engine)"
+                        hasUsageAccess || hasAccessibility -> "Stopped — Tap to restart monitoring service"
+                        else -> "Permissions required — Tap to open Accessibility Settings"
+                    },
+                    icon = Icons.Default.Shield,
+                    iconColor = if (isServiceEnabled && (isAccessibilityRunning || isMonitorRunning)) Color(0xFF10B981) else MaterialTheme.colorScheme.primary,
+                    onClick = {
+                        if (isServiceEnabled && (hasUsageAccess || hasAccessibility)) {
+                            AppMonitorService.start(context)
+                        } else {
+                            PermissionUtils.openAccessibilitySettings(context)
+                        }
+                    },
+                    tag = "settings_monitoring_status_item"
+                )
+
+                SettingsItem(
+                    title = "Battery Optimization Guidance",
+                    subtitle = if (isBatteryUnrestricted) {
+                        "Unrestricted — Protected from aggressive OEM background killing"
+                    } else {
+                        "Optimized — Tap to allow unrestricted background monitoring"
+                    },
+                    icon = Icons.Default.BatteryChargingFull,
+                    iconColor = if (isBatteryUnrestricted) Color(0xFF10B981) else Color(0xFFF59E0B),
+                    onClick = { PermissionUtils.openBatteryOptimizationSettings(context) },
+                    tag = "settings_battery_guidance_item"
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -366,8 +487,16 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // SECTION: Appearance
-                SettingsSectionHeader("Appearance")
+                // SECTION: Appearance & Lock Screen Customization
+                SettingsSectionHeader("Appearance & Lock Screen")
+
+                SettingsItem(
+                    title = "Lock Screen Studio (Photo & Colors)",
+                    subtitle = "${lockScreenConfig.preset.displayName} • ${lockScreenConfig.wallpaperMode.displayName}",
+                    icon = Icons.Default.Wallpaper,
+                    onClick = onNavigateToLockCustomization,
+                    tag = "settings_lock_customization_item"
+                )
 
                 SettingsItem(
                     title = "Theme Mode",
@@ -377,17 +506,35 @@ fun SettingsScreen(
                     tag = "theme_mode_item"
                 )
 
+                SettingsToggleItem(
+                    title = "Fake Crash Privacy Decoy",
+                    subtitle = "Shows a clearly marked Privacy Decoy shield before PIN entry without crashing the app",
+                    icon = Icons.Default.VisibilityOff,
+                    checked = isFakeCrashEnabled,
+                    enabled = true,
+                    onCheckedChange = { enabled ->
+                        preferences.setFakeCrashScreenEnabled(enabled)
+                    },
+                    tag = "fake_crash_decoy_toggle"
+                )
+
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // SECTION: Recovery & Data
                 SettingsSectionHeader("Recovery & Danger Zone")
 
                 SettingsItem(
-                    title = "Forgot PIN / Reset App Lock",
-                    subtitle = "Wipes local PIN and resets database configuration safely",
+                    title = "Reset App Lock Configuration",
+                    subtitle = "Requires PIN confirmation to erase credentials and locked app list safely",
                     icon = Icons.Default.RestartAlt,
                     iconColor = MaterialTheme.colorScheme.error,
-                    onClick = { showResetDialog = true },
+                    onClick = {
+                        if (isSecureSettingsGuardEnabled && preferences.hasPin()) {
+                            pendingProtectedAction = "RESET_APP"
+                        } else {
+                            showResetDialog = true
+                        }
+                    },
                     tag = "reset_app_item"
                 )
 
@@ -558,7 +705,6 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    currentTimeout = timeout
                                     preferences.setLockTimeout(timeout)
                                     showTimeoutDialog = false
                                 }
@@ -568,7 +714,6 @@ fun SettingsScreen(
                             RadioButton(
                                 selected = currentTimeout == timeout,
                                 onClick = {
-                                    currentTimeout = timeout
                                     preferences.setLockTimeout(timeout)
                                     showTimeoutDialog = false
                                 }
@@ -725,6 +870,204 @@ fun SettingsScreen(
             }
         )
     }
+
+    // Explicit Camera Consent Dialog before enabling Intruder Selfie Capture
+    if (showCameraConsentDialog) {
+        AlertDialog(
+            onDismissRequest = { showCameraConsentDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.CameraAlt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = { Text("Enable Intruder Selfie Capture?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "With your explicit permission, App Lock will capture a front-camera photo ONLY after $maxFailedThreshold consecutive failed unlock attempts. Photos remain strictly inside private on-device storage and are never uploaded.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCameraConsentDialog = false
+                        if (IntruderCaptureHelper.hasCameraPermission(context)) {
+                            hasCameraPermission = true
+                            isIntruderDetectionActive = true
+                            preferences.setIntruderDetectionEnabled(true)
+                        } else {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                ) {
+                    Text("I Consent & Enable")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCameraConsentDialog = false }) { Text("Cancel") }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // Secure Settings PIN Verification Dialog for sensitive security changes
+    if (pendingProtectedAction != null) {
+        val currentPinLen = remember { securityManager.getConfiguredPinLength() }
+        var verifyPinText by remember(pendingProtectedAction) { mutableStateOf("") }
+        var verifyError by remember(pendingProtectedAction) { mutableStateOf<String?>(null) }
+        var isVerifyingAction by remember(pendingProtectedAction) { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isVerifyingAction) pendingProtectedAction = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(28.dp)
+                )
+            },
+            title = { Text("Verify Master PIN", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter your current $currentPinLen-digit PIN to authorize this security setting change.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = verifyPinText,
+                        onValueChange = {
+                            if (it.length <= currentPinLen && it.all(Char::isDigit)) {
+                                verifyPinText = it
+                                verifyError = null
+                            }
+                        },
+                        label = { Text("Current $currentPinLen-Digit PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("secure_settings_pin_input")
+                    )
+                    if (verifyError != null) {
+                        Text(
+                            text = verifyError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isVerifyingAction && verifyPinText.length == currentPinLen,
+                    onClick = {
+                        val action = pendingProtectedAction ?: return@Button
+                        isVerifyingAction = true
+                        coroutineScope.launch {
+                            val ok = withContext(Dispatchers.Default) {
+                                securityManager.verifyPin(verifyPinText)
+                            }
+                            isVerifyingAction = false
+                            if (ok) {
+                                pendingProtectedAction = null
+                                when (action) {
+                                    "RESET_APP" -> showResetDialog = true
+                                    "DISABLE_SECURE_SETTINGS" -> preferences.setSecureSettingsGuardEnabled(false)
+                                    "GENERATE_RECOVERY_KEY" -> {
+                                        val key = withContext(Dispatchers.Default) {
+                                            securityManager.generateAndSaveRecoveryKey()
+                                        }
+                                        hasRecoveryKey = true
+                                        generatedRecoveryKey = key
+                                    }
+                                }
+                            } else {
+                                verifyError = "Incorrect PIN. Please try again."
+                                verifyPinText = ""
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("secure_settings_verify_button")
+                ) {
+                    Text(if (isVerifyingAction) "Verifying..." else "Confirm")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !isVerifyingAction, onClick = { pendingProtectedAction = null }) {
+                    Text("Cancel")
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // One-Time Display of Newly Generated Emergency Recovery Key
+    if (generatedRecoveryKey != null) {
+        val keyStr = generatedRecoveryKey!!
+        AlertDialog(
+            onDismissRequest = { generatedRecoveryKey = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Key,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = { Text("Save Your Recovery Key", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Write down or store this one-time key safely offline. Only its cryptographic hash is saved on this device, so it cannot be viewed again.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = keyStr,
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.5.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 14.dp, horizontal = 12.dp)
+                                .testTag("generated_recovery_key_text")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        try {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("App Lock Recovery Key", keyStr))
+                        } catch (_: Exception) {}
+                        generatedRecoveryKey = null
+                    }
+                ) {
+                    Text("Copy & Done")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { generatedRecoveryKey = null }) {
+                    Text("Close")
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
 }
 
 @Composable
@@ -875,8 +1218,8 @@ private fun SettingsToggleItem(
 }
 
 private enum class ChangePinStep(val title: String, val subtitle: String, val stepLabel: String) {
-    VERIFY_OLD("Verify Current PIN", "Enter your current 4-digit PIN", "Step 1 of 3"),
-    ENTER_NEW("Set New PIN", "Enter a new 4-digit numeric PIN", "Step 2 of 3"),
+    VERIFY_OLD("Verify Current PIN", "Enter your current numeric PIN", "Step 1 of 3"),
+    ENTER_NEW("Set New PIN", "Choose 4 or 6 digits for your new PIN", "Step 2 of 3"),
     CONFIRM_NEW("Confirm New PIN", "Re-enter your new PIN to confirm", "Step 3 of 3")
 }
 
@@ -887,20 +1230,24 @@ fun ChangePinDialog(
     onSuccess: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val existingPinLen = remember { securityManager.getConfiguredPinLength() }
+    var targetNewPinLen by remember { mutableIntStateOf(existingPinLen) }
     var step by remember { mutableStateOf(ChangePinStep.VERIFY_OLD) }
     var currentInput by remember { mutableStateOf("") }
     var newPinDraft by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
 
+    val activeExpectedLen = if (step == ChangePinStep.VERIFY_OLD) existingPinLen else targetNewPinLen
+
     fun handleDigit(digit: String) {
-        if (currentInput.length < 4) {
+        if (currentInput.length < activeExpectedLen) {
             errorMessage = null
             isError = false
             val updated = currentInput + digit
             currentInput = updated
 
-            if (updated.length == 4) {
+            if (updated.length == activeExpectedLen) {
                 when (step) {
                     ChangePinStep.VERIFY_OLD -> {
                         val isValid = securityManager.verifyPin(updated)
@@ -986,6 +1333,24 @@ fun ChangePinDialog(
                     textAlign = TextAlign.Center
                 )
 
+                if (step == ChangePinStep.ENTER_NEW) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(4, 6).forEach { len ->
+                            androidx.compose.material3.FilterChip(
+                                selected = targetNewPinLen == len,
+                                onClick = {
+                                    targetNewPinLen = len
+                                    currentInput = ""
+                                    errorMessage = null
+                                },
+                                label = { Text("$len Digits") },
+                                modifier = Modifier.testTag("change_pin_len_$len")
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Card(
@@ -1008,7 +1373,7 @@ fun ChangePinDialog(
 
                 PinDots(
                     pinLength = currentInput.length,
-                    maxLength = 4,
+                    maxLength = activeExpectedLen,
                     isError = isError,
                     modifier = Modifier.testTag("change_pin_dots")
                 )

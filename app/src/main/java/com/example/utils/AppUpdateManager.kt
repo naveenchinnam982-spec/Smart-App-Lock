@@ -230,7 +230,7 @@ object AppUpdateManager {
             downloadUrl = obj.optString("downloadUrl", ""),
             playStoreUrl = obj.optString("playStoreUrl", "market://details?id=com.aistudio.applock.xqvz"),
             apkSizeBytes = obj.optLong("apkSizeBytes", 15_400_000L),
-            apkSha256 = obj.optString("apkSha256", null),
+            apkSha256 = obj.optString("apkSha256", "").ifBlank { null },
             isPublished = obj.optBoolean("isPublished", true)
         )
     }

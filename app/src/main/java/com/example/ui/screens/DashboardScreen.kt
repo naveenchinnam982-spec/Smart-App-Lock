@@ -41,19 +41,24 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -68,6 +73,8 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -106,8 +113,10 @@ import com.example.R
 import com.example.data.local.LockedAppEntity
 import com.example.data.local.SecurityEventEntity
 import com.example.data.model.SecurityProfile
+import com.example.data.model.ThemeMode
 import com.example.data.repository.AppRepository
 import com.example.security.BiometricHelper
+import com.example.service.AppAccessibilityService
 import com.example.service.AppMonitorService
 import com.example.service.AppSessionManager
 import com.example.ui.components.AppIcon
@@ -136,6 +145,7 @@ fun DashboardScreen(
     onNavigateToGuestMode: () -> Unit,
     onNavigateToPrivacyCenter: () -> Unit,
     onNavigateToNotificationPrivacy: () -> Unit,
+    onNavigateToLockCustomization: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -153,8 +163,17 @@ fun DashboardScreen(
     val customPhotoPath by preferences.customPhotoPathFlow.collectAsState()
     val isBiometricEnabled by preferences.biometricEnabledFlow.collectAsState()
     val authMethod by preferences.authMethodFlow.collectAsState()
+    val themeMode by preferences.themeModeFlow.collectAsState()
+    val lockScreenConfig by preferences.lockScreenConfigFlow.collectAsState()
+    val isMonitorServiceRunning by AppMonitorService.isRunningFlow.collectAsState()
+    val isAccessibilityRunning by AppAccessibilityService.isRunningFlow.collectAsState()
+    val packageChangeVersion by AppSessionManager.packageChangeVersionFlow.collectAsState()
 
     var lastEvent by remember { mutableStateOf<SecurityEventEntity?>(null) }
+    var totalProtectableApps by remember { mutableStateOf(0) }
+    var dashboardSearchQuery by remember { mutableStateOf("") }
+    var hasUsageAccess by remember { mutableStateOf(PermissionUtils.hasUsageAccessPermission(context)) }
+    var hasOverlay by remember { mutableStateOf(PermissionUtils.hasOverlayPermission(context)) }
     var hasCorePermissions by remember {
         mutableStateOf(PermissionUtils.areCorePermissionsGranted(context))
     }
@@ -168,37 +187,39 @@ fun DashboardScreen(
     var showEmergencyLockConfirm by remember { mutableStateOf(false) }
     var showDisableProtectionConfirm by remember { mutableStateOf(false) }
     var showMaxSecurityConfirm by remember { mutableStateOf(false) }
+    var showAppearanceDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
     var emergencyLockSuccessBanner by remember { mutableStateOf(false) }
     var pendingUpdateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
 
+    val unprotectedAppsCount = (totalProtectableApps - lockedAppsCount).coerceAtLeast(0)
+
     val dateFormatter = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 
-    // Android Photo Picker launcher to select or update personal photo safely
+    var pendingDashboardDpUri by remember { mutableStateOf<android.net.Uri?>(null) }
+
+    // Android Photo Picker launcher to select or update personal DP safely (synced to Dashboard + Lock Screen)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            coroutineScope.launch(Dispatchers.IO) {
-                try {
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                    val targetFile = File(context.filesDir, "personal_photo.jpg")
-                    inputStream?.use { input ->
-                        FileOutputStream(targetFile).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    preferences.setCustomPhotoPath(targetFile.absolutePath)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
+            pendingDashboardDpUri = uri
         }
     }
 
-    // Determine photo model: custom user image file or bundled personal photo asset
-    val photoModel = remember(customPhotoPath) {
-        if (!customPhotoPath.isNullOrEmpty() && File(customPhotoPath!!).exists()) {
-            File(customPhotoPath!!)
+    // Resolve active DP: prefer LockScreenConfig.profilePhotoPath, then legacy customPhotoPath, then bundled default
+    val activeDpFile = remember(lockScreenConfig.profilePhotoPath, customPhotoPath) {
+        lockScreenConfig.resolveProfilePhotoFile()
+            ?: customPhotoPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val photoModel = remember(activeDpFile?.absolutePath, activeDpFile?.lastModified()) {
+        if (activeDpFile != null) {
+            coil.request.ImageRequest.Builder(context)
+                .data(activeDpFile)
+                .memoryCacheKey("${activeDpFile.absolutePath}_${activeDpFile.lastModified()}")
+                .diskCacheKey("${activeDpFile.absolutePath}_${activeDpFile.lastModified()}")
+                .crossfade(true)
+                .build()
         } else {
             R.drawable.personal_photo
         }
@@ -206,11 +227,18 @@ fun DashboardScreen(
 
     fun refreshState() {
         coroutineScope.launch {
-            hasCorePermissions = PermissionUtils.areCorePermissionsGranted(context)
+            hasUsageAccess = PermissionUtils.hasUsageAccessPermission(context)
+            hasOverlay = PermissionUtils.hasOverlayPermission(context)
             hasAccessibility = PermissionUtils.isAccessibilityServiceEnabled(context)
+            hasCorePermissions = PermissionUtils.areCorePermissionsGranted(context)
             isBiometricAvailable = BiometricHelper.isBiometricAvailable(context)
             lastEvent = repository.getLastSecurityEvent()
-            if ((PermissionUtils.hasUsageAccessPermission(context) || hasAccessibility) && isServiceActive) {
+            totalProtectableApps = try {
+                repository.getInstalledApps().count { !it.isCriticalSystemApp }
+            } catch (_: Exception) {
+                totalProtectableApps
+            }
+            if ((hasUsageAccess || hasAccessibility) && isServiceActive) {
                 AppMonitorService.start(context)
             }
         }
@@ -224,6 +252,10 @@ fun DashboardScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(packageChangeVersion) {
+        refreshState()
     }
 
     LaunchedEffect(Unit) {
@@ -430,7 +462,9 @@ fun DashboardScreen(
                 if (!hasCorePermissions) {
                     Card(
                         onClick = onNavigateToPermissions,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_permission_warning_banner"),
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
@@ -451,12 +485,12 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Permissions Required",
+                                    text = "Protection Degraded — Permissions Missing",
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
                                 Text(
-                                    text = "Tap to grant Usage Access and Overlay permissions.",
+                                    text = "Tap to restore Usage Access and Overlay permissions.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
                                 )
@@ -465,6 +499,50 @@ fun DashboardScreen(
                                 imageVector = Icons.Default.ChevronRight,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                } else if (isServiceActive && !isMonitorServiceRunning && !isAccessibilityRunning) {
+                    // Tamper / Service Termination Recovery Banner
+                    Card(
+                        onClick = { AppMonitorService.start(context) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_service_recovery_banner"),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Monitoring Service Interrupted",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    text = "Tap to restart background protection immediately.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f)
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
                             )
                         }
                     }
@@ -493,24 +571,32 @@ fun DashboardScreen(
                             .padding(top = 22.dp, bottom = 20.dp, start = 20.dp, end = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // Personal Photo in a modern rounded card with high quality rendering & exact aspect ratio
+                        // Personal Photo in a large modern rounded card (tap directly to change — no camera badge overlay)
                         Box(
-                            contentAlignment = Alignment.BottomEnd,
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(150.dp)
+                                .size(210.dp)
                                 .shadow(
-                                    elevation = 8.dp,
-                                    shape = RoundedCornerShape(24.dp),
+                                    elevation = 10.dp,
+                                    shape = RoundedCornerShape(30.dp),
                                     clip = false
                                 )
+                                .clip(RoundedCornerShape(30.dp))
+                                .clickable {
+                                    com.example.MainActivity.suppressNextSelfRelock = true
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                                .testTag("edit_photo_button")
                         ) {
                             Card(
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(30.dp),
                                 colors = CardDefaults.cardColors(
                                     containerColor = MaterialTheme.colorScheme.surface
                                 ),
                                 border = BorderStroke(
-                                    2.5.dp,
+                                    3.dp,
                                     Brush.linearGradient(
                                         listOf(
                                             MaterialTheme.colorScheme.primary,
@@ -526,31 +612,8 @@ fun DashboardScreen(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .clip(RoundedCornerShape(22.dp))
+                                        .clip(RoundedCornerShape(27.dp))
                                         .testTag("personal_photo_image")
-                                )
-                            }
-
-                            // Camera / Photo update badge to let the user load or change their exact photo anytime
-                            Box(
-                                modifier = Modifier
-                                    .padding(4.dp)
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary)
-                                    .clickable {
-                                        photoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
-                                    .testTag("edit_photo_button"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CameraAlt,
-                                    contentDescription = "Change Personal Photo",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -842,51 +905,160 @@ fun DashboardScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
+                        // Row 1: Protected vs Unprotected Applications
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column {
-                                Text(
-                                    text = "$lockedAppsCount Apps Locked",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = when {
-                                        !hasCorePermissions -> "Engine: Permissions Needed"
-                                        !isServiceActive -> "Engine: Paused"
-                                        hasAccessibility -> "Engine: Accessibility (Instant)"
-                                        else -> "Engine: Usage Access"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = when {
-                                        !isBiometricAvailable -> "Biometric: Unavailable"
-                                        isBiometricEnabled -> "Biometric: Enabled"
-                                        else -> "Biometric: Disabled"
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (biometricActive) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "Auth: ${authMethod.displayName}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            DashboardMetricChip(
+                                label = "Protected Apps",
+                                value = "$lockedAppsCount",
+                                valueColor = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("metric_protected_apps"),
+                                onClick = onNavigateToAddApps
+                            )
+                            DashboardMetricChip(
+                                label = "Unprotected Apps",
+                                value = "$unprotectedAppsCount",
+                                valueColor = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("metric_unprotected_apps"),
+                                onClick = onNavigateToAddApps
+                            )
                         }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Row 2: Monitoring Service, Fingerprint & Permissions Status
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            val monitoringLabel = when {
+                                !hasCorePermissions -> "Needs Permissions"
+                                !isServiceActive -> "Paused"
+                                isAccessibilityRunning -> "Running (Instant)"
+                                isMonitorServiceRunning -> "Running (Usage)"
+                                else -> "Standby"
+                            }
+                            DashboardMetricChip(
+                                label = "Monitoring Service",
+                                value = monitoringLabel,
+                                valueColor = if (isServiceActive && hasCorePermissions && (isAccessibilityRunning || isMonitorServiceRunning)) {
+                                    Color(0xFF10B981)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("metric_monitoring_status"),
+                                onClick = onNavigateToPermissions
+                            )
+                            DashboardMetricChip(
+                                label = "Fingerprint",
+                                value = when {
+                                    !isBiometricAvailable -> "Unavailable"
+                                    isBiometricEnabled -> "Enabled"
+                                    else -> "Disabled"
+                                },
+                                valueColor = if (biometricActive) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("metric_fingerprint_status"),
+                                onClick = onNavigateToSettings
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        DashboardMetricChip(
+                            label = "Permissions Status",
+                            value = if (hasCorePermissions) {
+                                "Granted (Overlay + ${if (hasAccessibility) "Accessibility" else "Usage Access"})"
+                            } else {
+                                val missing = buildList {
+                                    if (!hasUsageAccess && !hasAccessibility) add("Usage Access")
+                                    if (!hasOverlay) add("Overlay")
+                                }.joinToString(" & ")
+                                "Missing: $missing — Tap to fix"
+                            },
+                            valueColor = if (hasCorePermissions) Color(0xFF10B981) else MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("metric_permissions_status"),
+                            onClick = onNavigateToPermissions
+                        )
                     }
                 }
 
                 // ==========================================
-                // SECTION 5: PROTECTED APPS PREVIEW
+                // RECENT SECURITY ACTIVITY CARD
+                // ==========================================
+                Card(
+                    onClick = onNavigateToHistory,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("recent_security_activity_card"),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (lastEvent != null) MaterialTheme.colorScheme.errorContainer
+                                    else Color(0xFF10B981).copy(alpha = 0.15f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (lastEvent != null) Icons.Default.History else Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = if (lastEvent != null) MaterialTheme.colorScheme.error else Color(0xFF10B981),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Recent Security Activity",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = lastEvent?.let { evt ->
+                                    "${evt.appName} • ${dateFormatter.format(Date(evt.timestamp))}"
+                                } ?: "No unauthorized attempts or tamper alerts recorded",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // ==========================================
+                // SECTION 5: PROTECTED APPS PREVIEW + SEARCH
                 // ==========================================
                 Card(
                     modifier = Modifier
@@ -965,14 +1137,61 @@ fun DashboardScreen(
                                 }
                             }
                         } else {
-                            // Show preview of actual selected applications (up to 4)
-                            val previewApps = remember(lockedAppsList) { lockedAppsList.take(4) }
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                previewApps.forEach { lockedApp ->
-                                    ProtectedAppPreviewRow(
-                                        lockedApp = lockedApp,
-                                        context = context
+                            OutlinedTextField(
+                                value = dashboardSearchQuery,
+                                onValueChange = { dashboardSearchQuery = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dashboard_search_input"),
+                                placeholder = { Text("Search protected apps...") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
                                     )
+                                },
+                                trailingIcon = {
+                                    if (dashboardSearchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { dashboardSearchQuery = "" }) {
+                                            Icon(
+                                                imageVector = Icons.Default.Clear,
+                                                contentDescription = "Clear search",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            val previewApps = remember(lockedAppsList, dashboardSearchQuery) {
+                                val filtered = if (dashboardSearchQuery.isBlank()) {
+                                    lockedAppsList
+                                } else {
+                                    lockedAppsList.filter {
+                                        it.appName.contains(dashboardSearchQuery, ignoreCase = true) ||
+                                            it.packageName.contains(dashboardSearchQuery, ignoreCase = true)
+                                    }
+                                }
+                                filtered.take(5)
+                            }
+                            if (previewApps.isEmpty()) {
+                                Text(
+                                    text = "No protected apps match \"$dashboardSearchQuery\"",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    previewApps.forEach { lockedApp ->
+                                        ProtectedAppPreviewRow(
+                                            lockedApp = lockedApp,
+                                            context = context
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1053,6 +1272,30 @@ fun DashboardScreen(
                     icon = Icons.Default.NotificationsActive,
                     onClick = onNavigateToNotificationPrivacy,
                     tag = "tile_notification_privacy"
+                )
+
+                DashboardNavTile(
+                    title = "Lock Screen Studio",
+                    subtitle = "${lockScreenConfig.preset.displayName} • Personal photos, per-app wallpapers & colors",
+                    icon = Icons.Default.Wallpaper,
+                    onClick = onNavigateToLockCustomization,
+                    tag = "tile_lock_customization"
+                )
+
+                DashboardNavTile(
+                    title = "Appearance",
+                    subtitle = "App Theme: ${themeMode.displayName}",
+                    icon = Icons.Default.DarkMode,
+                    onClick = { showAppearanceDialog = true },
+                    tag = "tile_appearance"
+                )
+
+                DashboardNavTile(
+                    title = "About App Lock",
+                    subtitle = "Version ${preferences.getAppVersion()} • Zero-cloud on-device protection",
+                    icon = Icons.Default.Info,
+                    onClick = { showAboutDialog = true },
+                    tag = "tile_about"
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -1182,6 +1425,86 @@ fun DashboardScreen(
         )
     }
 
+    // Quick Appearance (Theme Mode) Dialog
+    if (showAppearanceDialog) {
+        AlertDialog(
+            onDismissRequest = { showAppearanceDialog = false },
+            title = { Text("Appearance", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    ThemeMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    preferences.setThemeMode(mode)
+                                    showAppearanceDialog = false
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = themeMode == mode,
+                                onClick = {
+                                    preferences.setThemeMode(mode)
+                                    showAppearanceDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = mode.displayName,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showAppearanceDialog = false }) { Text("Close") }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // About App Lock Dialog
+    if (showAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = { Text("About App Lock", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Version ${preferences.getAppVersion()}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "App Lock protects your personal applications with salted PBKDF2-HMAC-SHA256 hashing, Android Keystore encryption, real Android BiometricPrompt authentication, and smart one-time session locking.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "All credentials, schedules, and security logs remain strictly on your device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showAboutDialog = false }) { Text("OK") }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
     // In-App Automatic Update Notification Dialog (Scenario A or Scenario B)
     if (pendingUpdateResult?.manifest != null && pendingUpdateResult?.scenario != UpdateScenario.NONE) {
         UpdateNotificationDialog(
@@ -1193,6 +1516,65 @@ fun DashboardScreen(
                 pendingUpdateResult = null
             }
         )
+    }
+
+    // Circular Profile Photo (DP) Cropper triggered from Dashboard camera button
+    pendingDashboardDpUri?.let { uri ->
+        com.example.ui.components.WallpaperCropDialog(
+            sourceUri = uri,
+            existingFilePath = null,
+            targetKey = "dp",
+            targetLabel = "Profile Picture (DP)",
+            previousFilePath = lockScreenConfig.profilePhotoPath,
+            isCircularCrop = true,
+            onDismiss = { pendingDashboardDpUri = null },
+            onApplied = { savedPath ->
+                val updated = lockScreenConfig.copy(
+                    profilePhotoPath = savedPath,
+                    showProfilePhoto = true
+                )
+                preferences.saveLockScreenConfig(updated)
+                preferences.setCustomPhotoPath(savedPath)
+                pendingDashboardDpUri = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun DashboardMetricChip(
+    label: String,
+    value: String,
+    valueColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

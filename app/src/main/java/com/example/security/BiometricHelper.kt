@@ -170,6 +170,14 @@ object BiometricHelper {
         onNegativeButtonClicked: () -> Unit = {},
         onCanceled: () -> Unit = {}
     ): BiometricPrompt? {
+        if (activity.isFinishing ||
+            activity.isDestroyed ||
+            activity.supportFragmentManager.isStateSaved ||
+            !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+        ) {
+            return null
+        }
+
         val status = checkAvailability(activity)
         if (status != BiometricAvailability.AVAILABLE) {
             onError(BiometricPrompt.ERROR_HW_UNAVAILABLE, status.message)
@@ -190,45 +198,147 @@ object BiometricHelper {
 
         val promptInfo = promptBuilder.build()
 
-        val biometricPrompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    super.onAuthenticationSucceeded(result)
-                    onSuccess()
-                }
+        return try {
+            val biometricPrompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onSuccess()
+                        }
+                    }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    super.onAuthenticationError(errorCode, errString)
-                    when (errorCode) {
-                        BiometricPrompt.ERROR_NEGATIVE_BUTTON -> {
-                            onNegativeButtonClicked()
-                            onError(errorCode, errString)
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        if (activity.isFinishing || activity.isDestroyed) return
+                        when (errorCode) {
+                            BiometricPrompt.ERROR_NEGATIVE_BUTTON -> {
+                                onNegativeButtonClicked()
+                                onError(errorCode, errString)
+                            }
+                            BiometricPrompt.ERROR_USER_CANCELED -> {
+                                onCanceled()
+                                onError(errorCode, errString)
+                            }
+                            else -> {
+                                onError(errorCode, errString)
+                            }
                         }
-                        BiometricPrompt.ERROR_USER_CANCELED -> {
-                            onCanceled()
-                            onError(errorCode, errString)
-                        }
-                        else -> {
-                            onError(errorCode, errString)
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        super.onAuthenticationFailed()
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onFailed()
                         }
                     }
                 }
-
-                override fun onAuthenticationFailed() {
-                    super.onAuthenticationFailed()
-                    onFailed()
-                }
-            }
-        )
-
-        try {
+            )
             biometricPrompt.authenticate(promptInfo)
-            return biometricPrompt
+            biometricPrompt
         } catch (e: Exception) {
-            onError(BiometricPrompt.ERROR_UNABLE_TO_PROCESS, e.localizedMessage ?: "Failed to start biometric prompt")
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                onError(BiometricPrompt.ERROR_UNABLE_TO_PROCESS, e.localizedMessage ?: "Failed to start biometric prompt")
+            }
+            null
+        }
+    }
+
+    /**
+     * Checks whether Android Device Credential fallback (device PIN, Pattern, or Password)
+     * is supported and configured on this device.
+     */
+    fun isDeviceCredentialAvailable(context: Context): Boolean {
+        val biometricManager = BiometricManager.from(context)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            biometricManager.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+        } else {
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            keyguard?.isDeviceSecure == true
+        }
+    }
+
+    /**
+     * Authenticates with Android BiometricPrompt allowing fallback to the device's system
+     * credential (PIN / Pattern / Password) where supported by Android.
+     */
+    fun authenticateWithDeviceCredentialFallback(
+        activity: FragmentActivity,
+        title: String = "Verify Device Identity",
+        subtitle: String = "Use biometrics or your device screen lock to continue",
+        onSuccess: () -> Unit,
+        onError: (errorCode: Int, errString: CharSequence) -> Unit = { _, _ -> },
+        onFailed: () -> Unit = {}
+    ): BiometricPrompt? {
+        if (activity.isFinishing ||
+            activity.isDestroyed ||
+            activity.supportFragmentManager.isStateSaved ||
+            !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+        ) {
             return null
+        }
+
+        if (!isDeviceCredentialAvailable(activity)) {
+            onError(BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL, "No screen lock or biometric enrolled on this device.")
+            return null
+        }
+
+        val executor = ContextCompat.getMainExecutor(activity)
+        val promptBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            promptBuilder.setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            promptBuilder.setDeviceCredentialAllowed(true)
+        }
+
+        val promptInfo = promptBuilder.build()
+
+        return try {
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onSuccess()
+                        }
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onError(errorCode, errString)
+                        }
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        super.onAuthenticationFailed()
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onFailed()
+                        }
+                    }
+                }
+            )
+            prompt.authenticate(promptInfo)
+            prompt
+        } catch (e: Exception) {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                onError(BiometricPrompt.ERROR_UNABLE_TO_PROCESS, e.localizedMessage ?: "Failed to start device credential prompt")
+            }
+            null
         }
     }
 }

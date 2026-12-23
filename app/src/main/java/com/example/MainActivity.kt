@@ -1,11 +1,13 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,12 +24,14 @@ import com.example.data.repository.AppRepository
 import com.example.security.BiometricHelper
 import com.example.security.SecurityManager
 import com.example.service.AppMonitorService
+import com.example.ui.LockActivity
 import com.example.ui.screens.AppAuthGateScreen
 import com.example.ui.screens.AppListScreen
 import com.example.ui.screens.CreatePatternScreen
 import com.example.ui.screens.CreatePinScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.GuestModeScreen
+import com.example.ui.screens.LockScreenCustomizationScreen
 import com.example.ui.screens.NotificationPrivacyScreen
 import com.example.ui.screens.PermissionScreen
 import com.example.ui.screens.PrivacyCenterScreen
@@ -45,10 +49,26 @@ class MainActivity : FragmentActivity() {
     private lateinit var securityManager: SecurityManager
 
     private var isSelfUnlocked by mutableStateOf(false)
+    private var openStudioPending by mutableStateOf(false)
     private var lastBackgroundTimestamp: Long = 0L
 
     companion object {
         private const val SELF_RELOCK_GRACE_MS = 15_000L
+
+        /**
+         * Temporarily suppresses the 15-second background re-lock gate while the user is
+         * choosing a personal photo in the Android system Photo Picker.
+         */
+        @Volatile
+        var suppressNextSelfRelock: Boolean = false
+    }
+
+    private fun consumeVerifiedStudioHandoff() {
+        if (LockActivity.verifiedOpenStudioAfterUnlock && preferences.isSetupCompleted()) {
+            LockActivity.verifiedOpenStudioAfterUnlock = false
+            isSelfUnlocked = true
+            openStudioPending = true
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,6 +82,7 @@ class MainActivity : FragmentActivity() {
         // Fresh install needs onboarding; configured install requires authentication first
         isSelfUnlocked = savedInstanceState?.getBoolean("is_self_unlocked", false)
             ?: !preferences.isSetupCompleted()
+        consumeVerifiedStudioHandoff()
 
         if (preferences.isSetupCompleted() &&
             preferences.isServiceEnabled() &&
@@ -94,6 +115,15 @@ class MainActivity : FragmentActivity() {
                         val navController = rememberNavController()
                         val startDestination = remember(isSetupCompletedNow) {
                             if (isSetupCompletedNow) "dashboard" else "welcome"
+                        }
+
+                        LaunchedEffect(openStudioPending) {
+                            if (openStudioPending && isSetupCompletedNow) {
+                                openStudioPending = false
+                                navController.navigate("lock_customization") {
+                                    launchSingleTop = true
+                                }
+                            }
                         }
 
                         NavHost(
@@ -171,7 +201,8 @@ class MainActivity : FragmentActivity() {
                                     onNavigateToSchedules = { navController.navigate("schedules") },
                                     onNavigateToGuestMode = { navController.navigate("guest_mode") },
                                     onNavigateToPrivacyCenter = { navController.navigate("privacy_center") },
-                                    onNavigateToNotificationPrivacy = { navController.navigate("notification_privacy") }
+                                    onNavigateToNotificationPrivacy = { navController.navigate("notification_privacy") },
+                                    onNavigateToLockCustomization = { navController.navigate("lock_customization") }
                                 )
                             }
 
@@ -189,6 +220,7 @@ class MainActivity : FragmentActivity() {
                                     onNavigateBack = { navController.popBackStack() },
                                     onNavigateToAppList = { navController.navigate("app_list") },
                                     onNavigateToCreatePattern = { navController.navigate("create_pattern") },
+                                    onNavigateToLockCustomization = { navController.navigate("lock_customization") },
                                     onResetCompleted = {
                                         AppMonitorService.stop(this@MainActivity)
                                         isSelfUnlocked = true
@@ -232,6 +264,14 @@ class MainActivity : FragmentActivity() {
                                     onNavigateBack = { navController.popBackStack() }
                                 )
                             }
+
+                            composable("lock_customization") {
+                                LockScreenCustomizationScreen(
+                                    repository = repository,
+                                    securityManager = securityManager,
+                                    onNavigateBack = { navController.popBackStack() }
+                                )
+                            }
                         }
                     }
                 }
@@ -247,14 +287,19 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations && preferences.isSetupCompleted()) {
-            lastBackgroundTimestamp = System.currentTimeMillis()
+            lastBackgroundTimestamp = android.os.SystemClock.elapsedRealtime()
         }
     }
 
     override fun onStart() {
         super.onStart()
+        if (suppressNextSelfRelock) {
+            suppressNextSelfRelock = false
+            lastBackgroundTimestamp = 0L
+            return
+        }
         if (preferences.isSetupCompleted() && lastBackgroundTimestamp > 0L) {
-            val awayMs = System.currentTimeMillis() - lastBackgroundTimestamp
+            val awayMs = android.os.SystemClock.elapsedRealtime() - lastBackgroundTimestamp
             if (awayMs >= SELF_RELOCK_GRACE_MS) {
                 isSelfUnlocked = false
             }
@@ -262,8 +307,15 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeVerifiedStudioHandoff()
+    }
+
     override fun onResume() {
         super.onResume()
+        consumeVerifiedStudioHandoff()
         if (preferences.isSetupCompleted() &&
             preferences.isServiceEnabled() &&
             (PermissionUtils.hasUsageAccessPermission(this) || PermissionUtils.isAccessibilityServiceEnabled(this))

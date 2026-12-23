@@ -60,6 +60,7 @@ fun CreatePinScreen(
     modifier: Modifier = Modifier
 ) {
     var step by remember { mutableStateOf(PinStep.CREATE) }
+    var targetPinLength by remember { mutableStateOf(4) }
     var firstPin by remember { mutableStateOf("") }
     var currentInput by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -68,13 +69,13 @@ fun CreatePinScreen(
     val haptic = LocalHapticFeedback.current
 
     fun handleDigit(digit: String) {
-        if (currentInput.length < 4) {
+        if (currentInput.length < targetPinLength) {
             errorMessage = null
             isError = false
             val newInput = currentInput + digit
             currentInput = newInput
 
-            if (newInput.length == 4) {
+            if (newInput.length == targetPinLength) {
                 when (step) {
                     PinStep.CREATE -> {
                         firstPin = newInput
@@ -150,7 +151,7 @@ fun CreatePinScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 AnimatedContent(
                     targetState = step,
@@ -170,9 +171,9 @@ fun CreatePinScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = if (targetStep == PinStep.CREATE) {
-                                "Set a 4-digit PIN as your master fallback when biometrics are unavailable"
+                                "Set a $targetPinLength-digit PIN as your master unlock code"
                             } else {
-                                "Re-enter your 4-digit PIN to verify"
+                                "Re-enter your $targetPinLength-digit PIN to verify"
                             },
                             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -181,7 +182,30 @@ fun CreatePinScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                if (step == PinStep.CREATE) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(4, 6).forEach { lengthOption ->
+                            val selected = targetPinLength == lengthOption
+                            androidx.compose.material3.FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    targetPinLength = lengthOption
+                                    currentInput = ""
+                                    firstPin = ""
+                                    errorMessage = null
+                                },
+                                label = { Text("$lengthOption-Digit PIN") },
+                                modifier = Modifier.testTag("pin_length_${lengthOption}_chip")
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Biometrics Fallback Notice Card
                 Card(
@@ -210,12 +234,12 @@ fun CreatePinScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 // PIN Dots Indicator
                 PinDots(
                     pinLength = currentInput.length,
-                    maxLength = 4,
+                    maxLength = targetPinLength,
                     isError = isError,
                     modifier = Modifier.testTag("pin_dots")
                 )
